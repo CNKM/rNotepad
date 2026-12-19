@@ -840,6 +840,8 @@
   function renderMdContent(tab) {
     if (tab.kind === 'html') { renderHtmlPreview(tab); return; }
     viewerEl.classList.remove('html-mode');
+    // HTML preview puts #content in flex layout; clear it when back to Markdown
+    contentEl.classList.remove('html-mode');
     if (!tab.text.trim()) {
       state.headings = [];
       contentEl.innerHTML = '<div class="empty-hint">空 Markdown 文档 · 右键进入编辑（F2 就地编辑 / F3 分屏编辑）</div>';
@@ -2247,6 +2249,7 @@
         var GLYPH = '<svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
           '<path d="M8 2v4m4-4v4m4-4v4"/><rect width="16" height="18" x="4" y="4" rx="2"/><path d="M8 10h6m-6 4h8m-8 4h5"/></svg>';
         var REPO = 'https://github.com/0x7c13/Notepads';
+        var PROJECT_URL = 'https://github.com/CNKM/rNotepad';
         about.innerHTML =
           '<div class="about-head">' +
             '<div class="about-logo">' + GLYPH + '</div>' +
@@ -2259,6 +2262,10 @@
             '<div class="about-card">' +
               '<div class="about-card-title">作者</div>' +
               '<div class="about-card-body">PeerLessSoul</div>' +
+            '</div>' +
+            '<div class="about-card">' +
+              '<div class="about-card-title">项目主页</div>' +
+              '<div class="about-card-body"><a class="about-link" href="' + PROJECT_URL + '">' + escapeHtml(PROJECT_URL) + '</a></div>' +
             '</div>' +
           '</div>' +
           '<div class="about-section-title">说明</div>' +

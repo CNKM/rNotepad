@@ -2,6 +2,18 @@
 
 轻量的 Windows 桌面文本 / Markdown / HTML 编辑器，使用 Rust + WebView2 实现，发布为单个 `rNotepad.exe`，无需安装。
 
+## 截图
+
+![rNotepad 主界面：Markdown 阅读视图与大纲](docs/screenshots/main.png)
+
+| 分屏编辑（源码 + 实时预览） | HTML 预览 |
+| --- | --- |
+| ![分屏编辑](docs/screenshots/split.png) | ![HTML 预览](docs/screenshots/html.png) |
+
+| 设置 | 毛玻璃透明（浅色主题） |
+| --- | --- |
+| ![设置](docs/screenshots/settings.png) | ![毛玻璃透明](docs/screenshots/acrylic.png) |
+
 ## 功能特性
 
 ### 文本与 Markdown
