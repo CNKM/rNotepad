@@ -1,0 +1,6 @@
+# 统一使用 LF 行尾；二进制资源不做转换
+* text=auto eol=lf
+*.ico binary
+*.rgba binary
+*.png binary
+*.exe binary

@@ -1,0 +1,14 @@
+# 构建产物
+/target/
+/dist/
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 系统文件
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rNotepad</title>
+<style>
+/*__STYLE__*/
+</style>
+</head>
+<body data-theme="dark">
+<div id="app">
+  <header id="topbar">
+    <button id="btnMenu" class="icon-btn" title="菜单"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    <div id="tabbar">
+      <div id="tabs"></div>
+      <button id="btnNewTab" class="icon-btn tab-add" title="新建标签 (Ctrl+N)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14M12 5v14"/></svg></button>
+    </div>
+    <div class="spacer"></div>
+    <span id="modeBadge" class="badge hidden">阅读</span>
+    <div id="winControls">
+      <button id="winMin" class="win-btn" title="最小化"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor" stroke-width="1"/></svg></button>
+      <button id="winMax" class="win-btn" title="最大化"><svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" fill="none" stroke="currentColor"/></svg></button>
+      <button id="winClose" class="win-btn win-close" title="关闭"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1"/></svg></button>
+    </div>
+  </header>
+
+  <div id="main">
+    <aside id="sidebar">
+      <div class="side-head">大纲</div>
+      <div id="outline"></div>
+    </aside>
+
+    <div id="textEditorPane" class="pane hidden">
+      <div id="lineGutter"><div id="lineGutterInner"></div></div>
+      <div id="gutterSep"></div>
+      <div id="editorWrap">
+        <div id="currentLine" class="hidden"></div>
+        <textarea id="textEditor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off"></textarea>
+      </div>
+    </div>
+
+    <div id="mdSourcePane" class="pane hidden">
+      <div id="mdToolbar" class="md-toolbar hidden"></div>
+      <textarea id="sourceEditor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+    </div>
+
+    <div id="splitter" class="hidden"></div>
+
+    <main id="viewer" class="pane hidden">
+      <article id="content" class="markdown-body"></article>
+    </main>
+
+    <div id="welcome" class="welcome hidden">
+      <div class="welcome-title">rNotepad</div>
+      <div class="welcome-sub">Ctrl+N 新建标签 · Ctrl+O 打开文件 · 将文件拖入窗口</div>
+    </div>
+  </div>
+
+  <div id="findBar" class="find-bar hidden">
+    <div class="find-row">
+      <button id="findToggleReplace" class="fb-btn" title="切换替换模式"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 3L4 7l4 4M4 7h16m-4 14l4-4l-4-4m4 4H4"/></svg></button>
+      <input id="findInput" class="fb-input" placeholder="查找" spellcheck="false">
+      <span id="findCount" class="fb-count"></span>
+      <button id="findPrev" class="fb-btn" title="查找上一个 (Shift+F3)"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m18 15l-6-6l-6 6"/></svg></button>
+      <button id="findNext" class="fb-btn" title="查找下一个 (F3)"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m6 9l6 6l6-6"/></svg></button>
+      <button id="findOptionsBtn" class="fb-btn" title="搜索选项"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0a2.34 2.34 0 0 0 3.319 1.915a2.34 2.34 0 0 1 2.33 4.033a2.34 2.34 0 0 0 0 3.831a2.34 2.34 0 0 1-2.33 4.033a2.34 2.34 0 0 0-3.319 1.915a2.34 2.34 0 0 1-4.659 0a2.34 2.34 0 0 0-3.32-1.915a2.34 2.34 0 0 1-2.33-4.033a2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></g></svg></button>
+      <button id="findClose" class="fb-btn" title="关闭 (Esc)"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+    <div id="findOptions" class="find-options hidden">
+      <label><input type="checkbox" id="optMatchCase"> 区分大小写</label>
+      <label><input type="checkbox" id="optWholeWord"> 全字匹配</label>
+      <label><input type="checkbox" id="optRegex"> 正则表达式</label>
+    </div>
+    <div id="replaceRow" class="find-row hidden">
+      <input id="replaceInput" class="fb-input" placeholder="替换为" spellcheck="false">
+      <button id="replaceOne" class="fb-btn fb-text" title="替换 (Alt+R)">替换</button>
+      <button id="replaceAll" class="fb-btn fb-text" title="全部替换 (Ctrl+Alt+Enter)">全部替换</button>
+    </div>
+  </div>
+
+  <div id="gotoBar" class="find-bar goto-bar hidden">
+    <div class="find-row">
+      <span class="goto-label">转到行：</span>
+      <input id="gotoInput" class="fb-input" placeholder="行号" spellcheck="false">
+      <button id="gotoGo" class="fb-btn fb-text">转到</button>
+      <button id="gotoClose" class="fb-btn"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+  </div>
+
+  <footer id="statusbar">
+    <span id="stLnCol" class="st-item"></span>
+    <span id="stModified" class="st-item st-btn hidden"></span>
+    <span id="stExternal" class="st-item st-btn hidden"></span>
+    <span class="spacer"></span>
+    <span id="stPath" class="st-item st-path"></span>
+    <span id="stEncoding" class="st-item st-btn"></span>
+    <span id="stEol" class="st-item st-btn"></span>
+    <span id="stZoom" class="st-item st-btn"></span>
+  </footer>
+
+  <div id="ctxMenu" class="ctx-menu hidden"></div>
+  <div id="mainMenu" class="ctx-menu hidden"></div>
+  <div id="modalLayer" class="modal-layer hidden"></div>
+  <div id="toast" class="toast hidden"></div>
+</div>
+<script>
+/*__MARKDOWN_JS__*/
+</script>
+<script>
+window.__store = /*__STORE__*/;
+window.__sysAccent = /*__SYS_ACCENT__*/;
+window.__version = /*__VERSION__*/;
+</script>
+<script>
+/*__APP_JS__*/
+</script>
+</body>
+</html>

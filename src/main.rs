@@ -1,0 +1,1443 @@
+#![windows_subsystem = "windows"]
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoop};
+use tao::window::{Fullscreen, Window, WindowBuilder};
+#[cfg(windows)]
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+const STYLE_CSS: &str = include_str!("../ui/style.css");
+const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
+const APP_JS: &str = include_str!("../ui/app.js");
+
+fn build_html(store_json: &str) -> String {
+    // Escape '<' so the injected JSON can never terminate the inline <script>.
+    let safe_store = store_json.replace('<', "\\u003c");
+    let sys_accent = system_accent_hex();
+    INDEX_HTML
+        .replace("/*__STYLE__*/", STYLE_CSS)
+        .replace("/*__MARKDOWN_JS__*/", MARKDOWN_JS)
+        .replace("/*__STORE__*/", &safe_store)
+        .replace("/*__SYS_ACCENT__*/", &format!("\"{}\"", sys_accent))
+        .replace("/*__VERSION__*/", &format!("\"{}\"", env!("CARGO_PKG_VERSION")))
+        .replace("/*__APP_JS__*/", APP_JS)
+}
+
+/// WebView2 keeps its profile (cache, GPU data, ...) here instead of next to
+/// the exe, so the program folder stays a single file.
+fn webview_data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("rNotepad").join("WebView2");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn store_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("rNotepad").join("store.json")
+}
+
+fn load_store() -> serde_json::Map<String, Value> {
+    fs::read_to_string(store_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn persist_store(map: &serde_json::Map<String, Value>) {
+    let path = store_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string(map) {
+        let _ = fs::write(path, s);
+    }
+}
+
+const WIN_STATE_KEY: &str = "rnotepad.window.v1";
+
+/// Saved normal (non-maximized) window geometry: (x, y, w, h, maximized).
+fn load_window_state(store: &serde_json::Map<String, Value>) -> Option<(i32, i32, u32, u32, bool)> {
+    let raw = store.get(WIN_STATE_KEY)?.as_str()?;
+    let v: Value = serde_json::from_str(raw).ok()?;
+    Some((
+        v.get("x")?.as_i64()? as i32,
+        v.get("y")?.as_i64()? as i32,
+        v.get("w")?.as_u64()? as u32,
+        v.get("h")?.as_u64()? as u32,
+        v.get("max").and_then(|b| b.as_bool()).unwrap_or(false),
+    ))
+}
+
+/// Startup window position setting: "remember" (default) or "center".
+fn start_position(store: &serde_json::Map<String, Value>) -> String {
+    store
+        .get("rnotepad.settings.v1")
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("windowStart").and_then(|x| x.as_str()).map(String::from))
+        .unwrap_or_else(|| "remember".to_string())
+}
+
+#[cfg(windows)]
+fn win_is_maximized(window: &Window) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    unsafe { IsZoomed(HWND(window.hwnd() as *mut core::ffi::c_void)).as_bool() }
+}
+
+#[cfg(not(windows))]
+fn win_is_maximized(window: &Window) -> bool {
+    window.is_maximized()
+}
+
+/// "Always on top" flag saved with the other settings.
+fn always_on_top_setting(store: &serde_json::Map<String, Value>) -> bool {
+    store
+        .get("rnotepad.settings.v1")
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("alwaysOnTop").and_then(|x| x.as_bool()))
+        .unwrap_or(false)
+}
+
+// ================= HTML preview protocol =================
+// The preview iframe is served through a read-only `rnp://` protocol (mapped by
+// wry to http://rnp.localhost/...). Only directories registered by the page
+// (the folder of an opened .html file) may be read.
+
+type PreviewRoots = Arc<Mutex<Vec<PathBuf>>>;
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn preview_mime_for(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "bmp" => "image/bmp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn preview_deny(code: u16, msg: &'static str) -> wry::http::Response<Cow<'static, [u8]>> {
+    wry::http::Response::builder()
+        .status(code)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(Cow::Borrowed(msg.as_bytes()))
+        .unwrap()
+}
+
+/// Serves `/p/<windows path>` from disk when it lies inside a registered root.
+fn preview_protocol_response(roots: &PreviewRoots, uri_path: &str) -> wry::http::Response<Cow<'static, [u8]>> {
+    let decoded = percent_decode(uri_path);
+    let rel = decoded.strip_prefix("/p/").unwrap_or("");
+    if rel.is_empty() {
+        return preview_deny(400, "bad path");
+    }
+    let win_path = rel.replace('/', "\\");
+    let canon = match fs::canonicalize(PathBuf::from(&win_path)) {
+        Ok(p) => p,
+        Err(_) => return preview_deny(404, "not found"),
+    };
+    let allowed = roots
+        .lock()
+        .map(|r| r.iter().any(|root| canon.starts_with(root)))
+        .unwrap_or(false);
+    if !allowed {
+        return preview_deny(403, "forbidden");
+    }
+    match fs::read(&canon) {
+        Ok(bytes) => wry::http::Response::builder()
+            .status(200)
+            .header("Content-Type", preview_mime_for(&canon))
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Cache-Control", "no-store")
+            .body(Cow::Owned(bytes))
+            .unwrap(),
+        Err(_) => preview_deny(404, "not found"),
+    }
+}
+
+/// True when at least a usable corner of the rect is on some monitor.
+fn geometry_on_screen(event_loop: &EventLoop<()>, x: i32, y: i32, w: u32, h: u32) -> bool {
+    for m in event_loop.available_monitors() {
+        let mp = m.position();
+        let ms = m.size();
+        let ix = (x + w as i32).min(mp.x + ms.width as i32) - x.max(mp.x);
+        let iy = (y + h as i32).min(mp.y + ms.height as i32) - y.max(mp.y);
+        if ix >= 120 && iy >= 80 {
+            return true;
+        }
+    }
+    false
+}
+
+fn save_window_state(
+    store: &Rc<RefCell<serde_json::Map<String, Value>>>,
+    geom: &Rc<RefCell<(i32, i32, u32, u32)>>,
+    window: &Window,
+) {
+    let g = *geom.borrow();
+    if g.2 < 100 || g.3 < 100 {
+        return;
+    }
+    let val = json!({"x": g.0, "y": g.1, "w": g.2, "h": g.3, "max": win_is_maximized(window)});
+    let mut map = store.borrow_mut();
+    map.insert(WIN_STATE_KEY.to_string(), Value::String(val.to_string()));
+    persist_store(&map);
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+fn resolve_relative(base_file: &str, target: &str) -> Option<PathBuf> {
+    let t = target.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(t);
+    if p.is_absolute() {
+        return Some(p);
+    }
+    let base = PathBuf::from(base_file);
+    let dir = base.parent()?;
+    Some(dir.join(p))
+}
+
+fn send_to_js(slot: &Rc<RefCell<Option<WebView>>>, payload: &Value) {
+    if let Some(webview) = slot.borrow().as_ref() {
+        if let Ok(serialized) = serde_json::to_string(payload) {
+            let _ = webview.evaluate_script(&format!("window.__host && window.__host({});", serialized));
+        }
+    }
+}
+
+fn mtime_ms(path: &Path) -> Option<u64> {
+    let md = fs::metadata(path).ok()?;
+    let modified = md.modified().ok()?;
+    let d = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(d.as_millis() as u64)
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let u = if little_endian {
+            u16::from_le_bytes([bytes[i], bytes[i + 1]])
+        } else {
+            u16::from_be_bytes([bytes[i], bytes[i + 1]])
+        };
+        units.push(u);
+        i += 2;
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn label_for(enc: &'static encoding_rs::Encoding) -> String {
+    enc.name().to_ascii_lowercase()
+}
+
+/// Decode raw bytes into (normalized text with \n, encoding label, line ending label).
+fn decode_bytes(bytes: &[u8], requested: &str) -> (String, String, String) {
+    let enc_label: String;
+    let text: String;
+
+    if requested.is_empty() || requested == "auto" {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            enc_label = "utf-8-bom".to_string();
+            text = String::from_utf8_lossy(&bytes[3..]).into_owned();
+        } else if bytes.starts_with(&[0xFF, 0xFE]) {
+            enc_label = "utf-16le".to_string();
+            text = decode_utf16(&bytes[2..], true);
+        } else if bytes.starts_with(&[0xFE, 0xFF]) {
+            enc_label = "utf-16be".to_string();
+            text = decode_utf16(&bytes[2..], false);
+        } else {
+            match std::str::from_utf8(bytes) {
+                Ok(s) => {
+                    enc_label = "utf-8".to_string();
+                    text = s.to_string();
+                }
+                Err(_) => {
+                    let mut detector =
+                        chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
+                    detector.feed(bytes, true);
+                    let enc = detector.guess(None, chardetng::Utf8Detection::Allow);
+                    let (cow, _, _) = enc.decode(bytes);
+                    enc_label = label_for(enc);
+                    text = cow.into_owned();
+                }
+            }
+        }
+    } else {
+        match requested {
+            "utf-8" => {
+                enc_label = "utf-8".to_string();
+                let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+                text = String::from_utf8_lossy(b).into_owned();
+            }
+            "utf-8-bom" => {
+                enc_label = "utf-8-bom".to_string();
+                let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+                text = String::from_utf8_lossy(b).into_owned();
+            }
+            "utf-16le" => {
+                enc_label = "utf-16le".to_string();
+                let b = bytes.strip_prefix(&[0xFF, 0xFE][..]).unwrap_or(bytes);
+                text = decode_utf16(b, true);
+            }
+            "utf-16be" => {
+                enc_label = "utf-16be".to_string();
+                let b = bytes.strip_prefix(&[0xFE, 0xFF][..]).unwrap_or(bytes);
+                text = decode_utf16(b, false);
+            }
+            other => {
+                let enc = encoding_rs::Encoding::for_label(other.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+                let (cow, _, _) = enc.decode(bytes);
+                enc_label = label_for(enc);
+                text = cow.into_owned();
+            }
+        }
+    }
+
+    let text = text.trim_start_matches('\u{feff}').to_string();
+    let crlf = text.matches("\r\n").count();
+    let total_cr = text.matches('\r').count();
+    let total_lf = text.matches('\n').count();
+    let cr = total_cr.saturating_sub(crlf);
+    let lf = total_lf.saturating_sub(crlf);
+    let eol = if crlf == 0 && cr == 0 && lf == 0 {
+        "crlf"
+    } else if crlf >= cr && crlf >= lf {
+        "crlf"
+    } else if cr > lf {
+        "cr"
+    } else {
+        "lf"
+    };
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    (normalized, enc_label, eol.to_string())
+}
+
+fn encode_text(text: &str, encoding: &str, eol: &str) -> Vec<u8> {
+    let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+    let with_eol: String = match eol {
+        "crlf" => lf.replace('\n', "\r\n"),
+        "cr" => lf.replace('\n', "\r"),
+        _ => lf,
+    };
+    match encoding {
+        "utf-8-bom" => {
+            let mut out = Vec::with_capacity(with_eol.len() + 3);
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(with_eol.as_bytes());
+            out
+        }
+        "utf-16le" => {
+            let mut out = vec![0xFF, 0xFE];
+            for u in with_eol.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+        "utf-16be" => {
+            let mut out = vec![0xFE, 0xFF];
+            for u in with_eol.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            out
+        }
+        "utf-8" | "" => with_eol.into_bytes(),
+        other => {
+            let enc = encoding_rs::Encoding::for_label(other.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+            let (cow, _, _) = enc.encode(&with_eol);
+            cow.into_owned()
+        }
+    }
+}
+
+/// Parse "#rrggbb" into RGB bytes.
+fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Apply window translucency: frosted glass (plain blur-behind) behind the window.
+/// `value` is the tint opacity (1.0 = fully opaque, accent disabled); `tint` is the RGB tint.
+/// Plain blur-behind is used on purpose: Windows 10's acrylic blur (state 4) is much heavier
+/// to composite and made dragging the window visibly sluggish.
+#[cfg(windows)]
+fn apply_opacity(window: &Window, value: f64, tint: [u8; 3]) {
+    use windows::Win32::Foundation::HWND;
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: i32,
+        accent_flags: i32,
+        gradient_color: u32,
+        animation_id: i32,
+    }
+    #[repr(C)]
+    struct WinCompAttrData {
+        attrib: i32,
+        data: *mut core::ffi::c_void,
+        size: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    }
+    const ACCENT_DISABLED: i32 = 0;
+    const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
+    const WCA_ACCENT_POLICY: i32 = 19;
+    let v = value.clamp(0.2, 1.0);
+    let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+    let mut policy = if v >= 0.999 {
+        AccentPolicy {
+            accent_state: ACCENT_DISABLED,
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        }
+    } else {
+        let a = (v * 255.0).round() as u32;
+        let color = (a << 24)
+            | ((tint[2] as u32) << 16)
+            | ((tint[1] as u32) << 8)
+            | (tint[0] as u32);
+        AccentPolicy {
+            accent_state: ACCENT_ENABLE_BLURBEHIND,
+            accent_flags: 2,
+            gradient_color: color,
+            animation_id: 0,
+        }
+    };
+    let mut data = WinCompAttrData {
+        attrib: WCA_ACCENT_POLICY,
+        data: &mut policy as *mut AccentPolicy as *mut core::ffi::c_void,
+        size: std::mem::size_of::<AccentPolicy>(),
+    };
+    unsafe {
+        // SetWindowCompositionAttribute is undocumented and missing from user32.lib.
+        let wide: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let module = GetModuleHandleW(wide.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(module, b"SetWindowCompositionAttribute\0".as_ptr());
+        if proc.is_null() {
+            return;
+        }
+        let f: unsafe extern "system" fn(HWND, *mut WinCompAttrData) -> i32 =
+            std::mem::transmute(proc);
+        f(hwnd, &mut data);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_opacity(_window: &Window, _value: f64, _tint: [u8; 3]) {}
+
+/// Minimize the window (tao's set_minimized is a no-op for undecorated windows here).
+#[cfg(windows)]
+fn minimize_window(window: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+    let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+#[cfg(not(windows))]
+fn minimize_window(_window: &Window) {}
+
+/// Opens a URL or a local path with the system default handler. Uses ShellExecuteW
+/// directly instead of `cmd /C start`, so characters like `&` or `|` in the target
+/// can never be interpreted as shell syntax.
+#[cfg(windows)]
+fn shell_open(target: &str) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    r.0 as isize > 32
+}
+
+#[cfg(not(windows))]
+fn shell_open(_target: &str) -> bool {
+    false
+}
+
+/// Windows accent colour used for window frames (DwmGetColorizationColor), as "#rrggbb".
+/// Injected into the page so the CSS window frame matches the system accent like Notepads.
+#[cfg(windows)]
+fn system_accent_hex() -> String {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetColorizationColor(colorization: *mut u32, opaque_blend: *mut i32) -> i32;
+    }
+    let mut color: u32 = 0;
+    let mut opaque: i32 = 0;
+    let hr = unsafe { DwmGetColorizationColor(&mut color, &mut opaque) };
+    if hr != 0 || color == 0 {
+        return String::new();
+    }
+    format!("#{:02x}{:02x}{:02x}", (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF)
+}
+
+#[cfg(not(windows))]
+fn system_accent_hex() -> String {
+    String::new()
+}
+
+/// Window / taskbar icon (48x48 RGBA generated alongside the .ico).
+fn set_app_icon(window: &Window) {
+    const ICON_RGBA: &[u8] = include_bytes!("../assets/icon48.rgba");
+    if let Ok(icon) = tao::window::Icon::from_rgba(ICON_RGBA.to_vec(), 48, 48) {
+        window.set_window_icon(Some(icon.clone()));
+        window.set_taskbar_icon(Some(icon));
+    }
+}
+
+/// System-level file associations (HKLM\Software\Classes). Writing needs elevation,
+/// so the UI re-launches this exe with `--assoc-apply` under a UAC prompt.
+#[cfg(windows)]
+mod assoc {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    pub const PROGIDS: [(&str, &str, &str); 4] = [
+        ("doc", "rNotepad.txt", "rNotepad 文本文档"),
+        ("md", "rNotepad.md", "rNotepad Markdown 文档"),
+        ("code", "rNotepad.code", "rNotepad 代码文件"),
+        ("data", "rNotepad.data", "rNotepad 数据文件"),
+    ];
+    const ICON_BYTES: [(&str, &[u8]); 4] = [
+        ("doc", include_bytes!("../assets/file_doc.ico")),
+        ("md", include_bytes!("../assets/file_md.ico")),
+        ("code", include_bytes!("../assets/file_code.ico")),
+        ("data", include_bytes!("../assets/file_data.ico")),
+    ];
+    const CLASSES: &str = "Software\\Classes\\";
+
+    pub fn category(ext: &str) -> &'static str {
+        match ext {
+            ".md" | ".markdown" => "md",
+            ".js" | ".ts" | ".css" | ".html" | ".htm" | ".py" | ".rs" | ".c" | ".h" | ".cpp"
+            | ".java" | ".sql" | ".ps1" | ".bat" | ".cmd" => "code",
+            ".json" | ".xml" | ".ini" | ".cfg" | ".conf" | ".yml" | ".yaml" | ".toml" => "data",
+            _ => "doc",
+        }
+    }
+
+    fn progid_for(ext: &str) -> &'static str {
+        let cat = category(ext);
+        PROGIDS.iter().find(|p| p.0 == cat).map(|p| p.1).unwrap_or("rNotepad.txt")
+    }
+
+    fn icons_dir() -> Option<std::path::PathBuf> {
+        std::env::var("APPDATA").ok().map(|a| std::path::PathBuf::from(a).join("rNotepad").join("icons"))
+    }
+
+    /// Writes the file-type icons next to the user's app data so the registry
+    /// DefaultIcon entries can point at them.
+    pub fn ensure_icons() -> Option<std::path::PathBuf> {
+        let dir = icons_dir()?;
+        let _ = std::fs::create_dir_all(&dir);
+        for (cat, bytes) in ICON_BYTES {
+            let _ = std::fs::write(dir.join(format!("file_{cat}.ico")), bytes);
+        }
+        Some(dir)
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn create_key(sub: &str) -> Option<HKEY> {
+        let w = wide(sub);
+        let mut h = HKEY::default();
+        let r = unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(w.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                None,
+                &mut h,
+                None,
+            )
+        };
+        if r == ERROR_SUCCESS { Some(h) } else { None }
+    }
+
+    unsafe fn open_key(sub: &str, write: bool) -> Option<HKEY> {
+        let w = wide(sub);
+        let mut h = HKEY::default();
+        let access = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
+        let r = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(w.as_ptr()), None, access, &mut h) };
+        if r == ERROR_SUCCESS { Some(h) } else { None }
+    }
+
+    unsafe fn set_sz(h: HKEY, name: Option<&str>, value: &str) {
+        let nw = name.map(wide);
+        let vw = wide(value);
+        let bytes = unsafe { std::slice::from_raw_parts(vw.as_ptr() as *const u8, vw.len() * 2) };
+        let name_ptr = match &nw {
+            Some(v) => PCWSTR(v.as_ptr()),
+            None => PCWSTR::null(),
+        };
+        unsafe {
+            let _ = RegSetValueExW(h, name_ptr, None, REG_SZ, Some(bytes));
+        }
+    }
+
+    unsafe fn get_sz(h: HKEY, name: Option<&str>) -> Option<String> {
+        let nw = name.map(wide);
+        let name_ptr = match &nw {
+            Some(v) => PCWSTR(v.as_ptr()),
+            None => PCWSTR::null(),
+        };
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut len: u32 = 0;
+        let r = unsafe { RegQueryValueExW(h, name_ptr, None, Some(&mut ty), None, Some(&mut len)) };
+        if r != ERROR_SUCCESS || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let r = unsafe {
+            RegQueryValueExW(h, name_ptr, None, Some(&mut ty), Some(buf.as_mut_ptr()), Some(&mut len))
+        };
+        if r != ERROR_SUCCESS {
+            return None;
+        }
+        let units: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Some(String::from_utf16_lossy(&units).trim_end_matches('\0').to_string())
+    }
+
+    fn exe_path() -> String {
+        std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    fn register_progid() {
+        let exe = exe_path();
+        let dir = ensure_icons();
+        unsafe {
+            for (cat, progid, desc) in PROGIDS {
+                if let Some(h) = create_key(progid) {
+                    set_sz(h, None, desc);
+                    let _ = RegCloseKey(h);
+                }
+                let icon = match &dir {
+                    Some(d) => format!("\"{}\",0", d.join(format!("file_{cat}.ico")).display()),
+                    None => format!("\"{}\",0", exe),
+                };
+                if let Some(h) = create_key(&format!("{progid}\\DefaultIcon")) {
+                    set_sz(h, None, &icon);
+                    let _ = RegCloseKey(h);
+                }
+                if let Some(h) = create_key(&format!("{progid}\\shell\\open\\command")) {
+                    set_sz(h, None, &format!("\"{}\" \"%1\"", exe));
+                    let _ = RegCloseKey(h);
+                }
+            }
+            if let Some(h) = create_key("Applications\\rNotepad.exe\\shell\\open\\command") {
+                set_sz(h, None, &format!("\"{}\" \"%1\"", exe));
+                let _ = RegCloseKey(h);
+            }
+            if let Some(h) = create_key("Applications\\rNotepad.exe") {
+                set_sz(h, Some("FriendlyAppName"), "rNotepad");
+                let _ = RegCloseKey(h);
+            }
+        }
+    }
+
+    pub fn normalize_ext(ext: &str) -> Option<String> {
+        let e = ext.trim().to_ascii_lowercase();
+        if e.len() < 2 || !e.starts_with('.') {
+            return None;
+        }
+        if !e[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return None;
+        }
+        Some(e)
+    }
+
+    pub fn is_associated(ext: &str) -> bool {
+        let Some(ext) = normalize_ext(ext) else { return false };
+        unsafe {
+            let Some(h) = open_key(&format!("{}{}", CLASSES, ext), false) else {
+                return false;
+            };
+            let val = get_sz(h, None);
+            let _ = RegCloseKey(h);
+            val.as_deref() == Some(progid_for(&ext))
+        }
+    }
+
+    /// Must run elevated: associates every extension in `on`, and removes our
+    /// ProgID from the remaining extensions in `all`.
+    pub fn apply(all: &[String], on: &[String]) -> bool {
+        register_progid();
+        let on_set: Vec<String> = on.iter().filter_map(|e| normalize_ext(e)).collect();
+        let all_set: Vec<String> = all.iter().filter_map(|e| normalize_ext(e)).collect();
+        let mut ok = true;
+        unsafe {
+            for ext in &all_set {
+                let sub = format!("{}{}", CLASSES, ext);
+                let pid = progid_for(ext);
+                if on_set.contains(ext) {
+                    if let Some(h) = create_key(&sub) {
+                        set_sz(h, None, pid);
+                        let _ = RegCloseKey(h);
+                        if let Some(ow) = create_key(&format!("{}\\OpenWithProgids", sub)) {
+                            set_sz(ow, Some(pid), "");
+                            let _ = RegCloseKey(ow);
+                        }
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    if let Some(h) = open_key(&sub, true) {
+                        if let Some(cur) = get_sz(h, None) {
+                            if cur.starts_with("rNotepad.") {
+                                let _ = RegDeleteValueW(h, PCWSTR::null());
+                            }
+                        }
+                        let _ = RegCloseKey(h);
+                    }
+                    if let Some(ow) = open_key(&format!("{}\\OpenWithProgids", sub), true) {
+                        for (_, progid, _) in PROGIDS {
+                            let pw = wide(progid);
+                            let _ = RegDeleteValueW(ow, PCWSTR(pw.as_ptr()));
+                        }
+                        let _ = RegCloseKey(ow);
+                    }
+                }
+            }
+            let _ = SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+        ok
+    }
+
+    /// Re-launch this exe elevated (`runas`) to write the HKLM associations.
+    pub fn launch_elevated(all: &[String], on: &[String]) -> bool {
+        let exe = exe_path();
+        let params = format!("--assoc-apply \"{}\" \"{}\"", all.join(","), on.join(","));
+        let wexe = wide(&exe);
+        let wparams = wide(&params);
+        let wrunas = wide("runas");
+        let r = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(wrunas.as_ptr()),
+                PCWSTR(wexe.as_ptr()),
+                PCWSTR(wparams.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        r.0 as isize > 32
+    }
+}
+
+#[cfg(windows)]
+fn assoc_is_associated(ext: &str) -> bool {
+    assoc::is_associated(ext)
+}
+
+#[cfg(windows)]
+fn assoc_apply(all: &[String], on: &[String]) -> bool {
+    assoc::apply(all, on)
+}
+
+#[cfg(windows)]
+fn assoc_launch_elevated(all: &[String], on: &[String]) -> bool {
+    assoc::launch_elevated(all, on)
+}
+
+#[cfg(windows)]
+fn assoc_ensure_icons() {
+    assoc::ensure_icons();
+}
+
+#[cfg(not(windows))]
+fn assoc_ensure_icons() {}
+
+#[cfg(not(windows))]
+fn assoc_is_associated(_ext: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn assoc_apply(_all: &[String], _on: &[String]) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn assoc_launch_elevated(_all: &[String], _on: &[String]) -> bool {
+    false
+}
+
+fn main() -> wry::Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(|s| s.as_str()) == Some("--assoc-apply") {
+        // Elevated helper mode: write HKLM associations and exit without a window.
+        let split = |s: Option<&String>| -> Vec<String> {
+            s.map(|v| v.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
+                .unwrap_or_default()
+        };
+        let all = split(raw_args.get(1));
+        let on = split(raw_args.get(2));
+        assoc_apply(&all, &on);
+        return Ok(());
+    }
+    assoc_ensure_icons();
+    let initial_paths: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+
+    let event_loop = EventLoop::new();
+    let store: Rc<RefCell<serde_json::Map<String, Value>>> = Rc::new(RefCell::new(load_store()));
+    let saved_win = load_window_state(&store.borrow());
+    let start_mode = start_position(&store.borrow());
+    let mut wb = WindowBuilder::new()
+        .with_title("rNotepad")
+        .with_min_inner_size(LogicalSize::new(720.0, 480.0))
+        .with_decorations(false)
+        .with_undecorated_shadow(false)
+        .with_transparent(true);
+    let mut restored_normal: Option<(i32, i32, u32, u32)> = None;
+    let (dw, dh) = (1280.0f64, 820.0f64);
+    let centered = |el: &EventLoop<()>| -> Option<LogicalPosition<f64>> {
+        let m = el.primary_monitor()?;
+        let ms = m.size();
+        let sf = m.scale_factor();
+        let mw = ms.width as f64 / sf;
+        let mh = ms.height as f64 / sf;
+        Some(LogicalPosition::new(
+            ((mw - dw) / 2.0).max(0.0),
+            ((mh - dh) / 2.0).max(0.0),
+        ))
+    };
+    match start_mode.as_str() {
+        "center" => {
+            wb = wb.with_inner_size(LogicalSize::new(dw, dh));
+            if let Some(p) = centered(&event_loop) {
+                wb = wb.with_position(p);
+            }
+        }
+        _ => match saved_win {
+            Some((x, y, w, h, max))
+                if w >= 720 && h >= 480 && geometry_on_screen(&event_loop, x, y, w, h) =>
+            {
+                wb = wb
+                    .with_inner_size(PhysicalSize::new(w, h))
+                    .with_position(PhysicalPosition::new(x, y))
+                    .with_maximized(max);
+                restored_normal = Some((x, y, w, h));
+            }
+            _ => {
+                // First launch (or the saved spot is gone): default size, centered on the primary screen.
+                wb = wb.with_inner_size(LogicalSize::new(dw, dh));
+                if let Some(p) = centered(&event_loop) {
+                    wb = wb.with_position(p);
+                }
+            }
+        },
+    }
+    let window = Rc::new(wb.build(&event_loop).expect("failed to create window"));
+
+    // Last known normal geometry (physical px), kept up to date while the window is
+    // neither maximized nor minimized; saved to the store when the app exits.
+    let geom: Rc<RefCell<(i32, i32, u32, u32)>> = Rc::new(RefCell::new((0, 0, 0, 0)));
+    if win_is_maximized(&window) {
+        if let Some(g) = restored_normal {
+            *geom.borrow_mut() = g;
+        }
+    }
+    if geom.borrow().2 == 0 {
+        if let Ok(p) = window.outer_position() {
+            let s = window.inner_size();
+            *geom.borrow_mut() = (p.x, p.y, s.width, s.height);
+        }
+    }
+
+    set_app_icon(&window);
+    if always_on_top_setting(&store.borrow()) {
+        window.set_always_on_top(true);
+    }
+
+    let webview_slot: Rc<RefCell<Option<WebView>>> = Rc::new(RefCell::new(None));
+    let js_ready = Rc::new(Cell::new(false));
+    let store_json = serde_json::to_string(&*store.borrow()).unwrap_or_else(|_| "{}".to_string());
+    let opacity_state: Rc<Cell<(f64, [u8; 3])>> = Rc::new(Cell::new((1.0f64, [13, 15, 18])));
+
+    // --- IPC: JS -> Rust ---
+    let ipc_slot = webview_slot.clone();
+    let ipc_window: Rc<Window> = window.clone();
+    let ipc_ready = js_ready.clone();
+    let ipc_initial = initial_paths.clone();
+    let ipc_store = store.clone();
+    let ipc_opacity = opacity_state.clone();
+    let ipc_geom = geom.clone();
+    let ipc_preview_roots: PreviewRoots = Arc::new(Mutex::new(Vec::new()));
+    let proto_preview_roots = ipc_preview_roots.clone();
+
+    let mut web_context = WebContext::new(Some(webview_data_dir()));
+    let builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_html(build_html(&store_json))
+        .with_transparent(true)
+        .with_custom_protocol("rnp".to_string(), move |_id, req: wry::http::Request<Vec<u8>>| {
+            preview_protocol_response(&proto_preview_roots, req.uri().path())
+        })
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            let payload: Value = match serde_json::from_str(req.body()) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let cmd = payload.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+            let req_id = payload.get("reqId").cloned().unwrap_or(Value::Null);
+
+            match cmd {
+                "ready" => {
+                    ipc_ready.set(true);
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({"type": "init", "paths": ipc_initial}),
+                    );
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({"type": "winState", "maximized": ipc_window.is_maximized()}),
+                    );
+                }
+                "open" => {
+                    let files = rfd::FileDialog::new()
+                        .add_filter("支持的文件", &["md", "markdown", "mdown", "mkd", "txt", "log", "json", "xml", "yaml", "yml", "toml", "ini", "csv", "js", "ts", "css", "html", "rs", "py", "c", "h", "cpp"])
+                        .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
+                        .add_filter("所有文件", &["*"])
+                        .pick_files();
+                    if let Some(paths) = files {
+                        let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                        send_to_js(&ipc_slot, &json!({"type": "files", "paths": list}));
+                    }
+                }
+                "readFile" => {
+                    let path_str = payload.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let enc = payload.get("encoding").and_then(|x| x.as_str()).unwrap_or("auto").to_string();
+                    let path = PathBuf::from(&path_str);
+                    match fs::read(&path) {
+                        Ok(bytes) => {
+                            let (content, encoding, line_ending) = decode_bytes(&bytes, &enc);
+                            send_to_js(
+                                &ipc_slot,
+                                &json!({
+                                    "type": "fileData",
+                                    "reqId": req_id,
+                                    "path": path_str,
+                                    "content": content,
+                                    "encoding": encoding,
+                                    "lineEnding": line_ending,
+                                    "mtime": mtime_ms(&path).unwrap_or(0)
+                                }),
+                            );
+                        }
+                        Err(e) => send_to_js(
+                            &ipc_slot,
+                            &json!({"type": "fileError", "reqId": req_id, "path": path_str, "error": format!("{}", e)}),
+                        ),
+                    }
+                }
+                "save" | "saveAs" => {
+                    let content = payload.get("content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let encoding = payload.get("encoding").and_then(|x| x.as_str()).unwrap_or("utf-8").to_string();
+                    let line_ending = payload.get("lineEnding").and_then(|x| x.as_str()).unwrap_or("crlf").to_string();
+                    let default_name = payload.get("defaultName").and_then(|x| x.as_str()).unwrap_or("untitled.txt").to_string();
+                    let force_dialog = cmd == "saveAs";
+                    let mut path: Option<PathBuf> = if force_dialog {
+                        None
+                    } else {
+                        payload.get("path").and_then(|x| x.as_str()).map(PathBuf::from)
+                    };
+                    if path.is_none() {
+                        path = rfd::FileDialog::new()
+                            .add_filter("Markdown", &["md"])
+                            .add_filter("文本文件", &["txt"])
+                            .add_filter("所有文件", &["*"])
+                            .set_file_name(&default_name)
+                            .save_file();
+                    }
+                    if let Some(p) = path {
+                        let bytes = encode_text(&content, &encoding, &line_ending);
+                        match fs::write(&p, &bytes) {
+                            Ok(_) => send_to_js(
+                                &ipc_slot,
+                                &json!({
+                                    "type": "saved",
+                                    "reqId": req_id,
+                                    "path": p.to_string_lossy(),
+                                    "mtime": mtime_ms(&p).unwrap_or(0)
+                                }),
+                            ),
+                            Err(e) => send_to_js(
+                                &ipc_slot,
+                                &json!({"type": "saveError", "reqId": req_id, "path": p.to_string_lossy(), "error": format!("{}", e)}),
+                            ),
+                        }
+                    } else {
+                        send_to_js(&ipc_slot, &json!({"type": "saveCanceled", "reqId": req_id}));
+                    }
+                }
+                "rename" => {
+                    let old = payload.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let new_name = payload.get("newName").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let old_path = PathBuf::from(&old);
+                    let result = match old_path.parent() {
+                        Some(dir) if !new_name.trim().is_empty() => {
+                            let new_path = dir.join(new_name.trim());
+                            match fs::rename(&old_path, &new_path) {
+                                Ok(_) => Ok(new_path),
+                                Err(e) => Err(format!("{}", e)),
+                            }
+                        }
+                        _ => Err("无效的文件名".to_string()),
+                    };
+                    match result {
+                        Ok(p) => send_to_js(
+                            &ipc_slot,
+                            &json!({"type": "renamed", "reqId": req_id, "oldPath": old, "path": p.to_string_lossy(), "mtime": mtime_ms(&p).unwrap_or(0)}),
+                        ),
+                        Err(e) => send_to_js(
+                            &ipc_slot,
+                            &json!({"type": "renameError", "reqId": req_id, "oldPath": old, "error": e}),
+                        ),
+                    }
+                }
+                "stat" => {
+                    let path_str = payload.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                    let path = Path::new(path_str);
+                    let exists = path.exists();
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({"type": "stat", "reqId": req_id, "path": path_str, "exists": exists, "mtime": if exists { mtime_ms(path).unwrap_or(0) } else { 0 }}),
+                    );
+                }
+                "revealPath" => {
+                    let path_str = payload.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                    if !path_str.is_empty() {
+                        // explorer parses its own command line: the path must be quoted by us.
+                        use std::os::windows::process::CommandExt as _;
+                        let _ = std::process::Command::new("explorer.exe")
+                            .raw_arg(format!("/select,\"{}\"", path_str))
+                            .spawn();
+                    }
+                }
+                "clipboardGet" => {
+                    let text = arboard::Clipboard::new()
+                        .and_then(|mut c| c.get_text())
+                        .unwrap_or_default();
+                    send_to_js(&ipc_slot, &json!({"type": "clipboard", "reqId": req_id, "text": text}));
+                }
+                "clipboardSet" => {
+                    let text = payload.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if let Ok(mut c) = arboard::Clipboard::new() {
+                        let _ = c.set_text(text);
+                    }
+                }
+                "readImage" => {
+                    let base = payload.get("basePath").and_then(|x| x.as_str()).unwrap_or("");
+                    let target = payload.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                    let resolved = resolve_relative(base, target);
+                    if let Some(p) = resolved {
+                        if let Ok(bytes) = fs::read(&p) {
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                            let data_url = format!("data:{};base64,{}", mime_for(&p), encoded);
+                            send_to_js(
+                                &ipc_slot,
+                                &json!({"type": "image", "reqId": req_id, "dataUrl": data_url}),
+                            );
+                            return;
+                        }
+                    }
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({"type": "image", "reqId": req_id, "dataUrl": Value::Null}),
+                    );
+                }
+                "openExternal" => {
+                    let url = payload.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+                        shell_open(url);
+                    }
+                }
+                "openLocalPath" => {
+                    let base = payload.get("basePath").and_then(|x| x.as_str()).unwrap_or("");
+                    let target = payload.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(p) = resolve_relative(base, target) {
+                        if p.exists() {
+                            shell_open(&p.to_string_lossy());
+                        }
+                    }
+                }
+                "newWindow" => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).spawn();
+                    }
+                }
+                "toggleFullscreen" => {
+                    let on = payload.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if on {
+                        ipc_window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    } else {
+                        ipc_window.set_fullscreen(None);
+                    }
+                    let (ov, ot) = ipc_opacity.get();
+                    apply_opacity(&ipc_window, ov, ot);
+                }
+                "windowDrag" => {
+                    let _ = ipc_window.drag_window();
+                }
+                "windowMinimize" => {
+                    minimize_window(&ipc_window);
+                }
+                "windowToggleMaximize" => {
+                    // Win32 IsZoomed is reliable here; tao's is_maximized can lag behind transitions.
+                    let max = !win_is_maximized(&ipc_window);
+                    ipc_window.set_maximized(max);
+                    // tao's style rewrite re-adds the frame style; re-apply the blur accent.
+                    let (ov2, ot2) = ipc_opacity.get();
+                    apply_opacity(&ipc_window, ov2, ot2);
+                    send_to_js(&ipc_slot, &json!({"type": "winState", "maximized": max}));
+                }
+                "winState" => {
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({"type": "winState", "reqId": req_id, "maximized": ipc_window.is_maximized()}),
+                    );
+                }
+                "setOpacity" => {
+                    let value = payload.get("value").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                    let tint = payload
+                        .get("tint")
+                        .and_then(|x| x.as_str())
+                        .and_then(parse_hex_rgb)
+                        .unwrap_or([13, 15, 18]);
+                    ipc_opacity.set((value, tint));
+                    apply_opacity(&ipc_window, value, tint);
+                }
+                "storeSet" => {
+                    let key = payload.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let value = payload.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if !key.is_empty() {
+                        let mut map = ipc_store.borrow_mut();
+                        map.insert(key, Value::String(value));
+                        persist_store(&map);
+                    }
+                }
+                "storeRemove" => {
+                    let key = payload.get("key").and_then(|x| x.as_str()).unwrap_or("");
+                    if !key.is_empty() {
+                        let mut map = ipc_store.borrow_mut();
+                        map.remove(key);
+                        persist_store(&map);
+                    }
+                }
+                "assocList" => {
+                    let exts: Vec<String> = payload
+                        .get("exts")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let mut map = serde_json::Map::new();
+                    for e in exts {
+                        let on = assoc_is_associated(&e);
+                        map.insert(e, Value::Bool(on));
+                    }
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({"type": "assocList", "reqId": req_id, "list": Value::Object(map)}),
+                    );
+                }
+                "assocApply" => {
+                    let list = |key: &str| -> Vec<String> {
+                        payload
+                            .get(key)
+                            .and_then(|x| x.as_array())
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                            .unwrap_or_default()
+                    };
+                    let all = list("all");
+                    let on = list("on");
+                    let ok = assoc_launch_elevated(&all, &on);
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({"type": "assocApply", "reqId": req_id, "ok": ok}),
+                    );
+                }
+                "alwaysOnTop" => {
+                    let on = payload.get("value").and_then(|v| v.as_bool()).unwrap_or(false);
+                    ipc_window.set_always_on_top(on);
+                }
+                "htmlRoot" => {
+                    let dir = payload.get("dir").and_then(|x| x.as_str()).unwrap_or("");
+                    if !dir.is_empty() {
+                        if let Ok(c) = fs::canonicalize(dir) {
+                            if let Ok(mut roots) = ipc_preview_roots.lock() {
+                                if !roots.iter().any(|r| r == &c) {
+                                    roots.push(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                "closeWindow" => {
+                    save_window_state(&ipc_store, &ipc_geom, &ipc_window);
+                    std::process::exit(0);
+                }
+                "title" => {
+                    let title = payload.get("text").and_then(|x| x.as_str()).unwrap_or("rNotepad");
+                    ipc_window.set_title(title);
+                }
+                _ => {}
+            }
+        });
+
+    // --- Drag & drop files onto window ---
+    let dd_slot = webview_slot.clone();
+    let builder = builder.with_drag_drop_handler(move |event| {
+        if let DragDropEvent::Drop { paths, .. } = event {
+            let list: Vec<String> = paths
+                .into_iter()
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            if !list.is_empty() {
+                send_to_js(&dd_slot, &json!({"type": "files", "paths": list}));
+            }
+        }
+        true
+    });
+
+    let webview = builder.build(&*window)?;
+    *webview_slot.borrow_mut() = Some(webview);
+
+    let close_ready = js_ready.clone();
+    let resize_slot = webview_slot.clone();
+    let resize_window = window.clone();
+    let resize_opacity = opacity_state.clone();
+    let resize_geom = geom.clone();
+    let geom_store = store.clone();
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if close_ready.get() {
+                    // Ask the frontend to confirm (unsaved changes dialog); it will call closeWindow.
+                    if let Some(webview) = webview_slot.borrow().as_ref() {
+                        let _ = webview.evaluate_script("window.__confirmClose && window.__confirmClose();");
+                    }
+                } else {
+                    save_window_state(&geom_store, &resize_geom, &resize_window);
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                // tao rewrites the window style on maximize/restore/fullscreen changes,
+                // which re-adds frame bits — re-apply the accent as well.
+                let (rv, rt) = resize_opacity.get();
+                apply_opacity(&resize_window, rv, rt);
+                send_to_js(
+                    &resize_slot,
+                    &json!({"type": "winState", "maximized": resize_window.is_maximized()}),
+                );
+                if !win_is_maximized(&resize_window) && !resize_window.is_minimized() {
+                    if let Ok(p) = resize_window.outer_position() {
+                        let s = resize_window.inner_size();
+                        if s.width >= 200 && s.height >= 150 {
+                            *resize_geom.borrow_mut() = (p.x, p.y, s.width, s.height);
+                        }
+                    }
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Moved(_),
+                ..
+            } => {
+                if !win_is_maximized(&resize_window) && !resize_window.is_minimized() {
+                    if let Ok(p) = resize_window.outer_position() {
+                        let s = resize_window.inner_size();
+                        if s.width >= 200 && s.height >= 150 {
+                            *resize_geom.borrow_mut() = (p.x, p.y, s.width, s.height);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::assoc;
+
+    // Keep in sync with ASSOC_EXTS in ui/app.js.
+    const UI_EXTS: [&str; 28] = [
+        ".txt", ".md", ".markdown", ".log", ".ini", ".cfg", ".conf", ".json", ".xml", ".yaml",
+        ".yml", ".toml", ".csv", ".html", ".htm", ".css", ".js", ".ts", ".py", ".rs", ".c", ".h",
+        ".cpp", ".java", ".sql", ".bat", ".cmd", ".ps1",
+    ];
+
+    #[test]
+    fn every_ui_extension_maps_to_a_registered_progid() {
+        for ext in UI_EXTS {
+            let cat = assoc::category(ext);
+            assert!(
+                assoc::PROGIDS.iter().any(|(c, _, _)| *c == cat),
+                "no progid for {ext} ({cat})"
+            );
+        }
+        assert_eq!(assoc::category(".md"), "md");
+        assert_eq!(assoc::category(".markdown"), "md");
+        for ext in [".js", ".ts", ".css", ".html", ".py", ".rs", ".cpp", ".ps1", ".bat", ".cmd"] {
+            assert_eq!(assoc::category(ext), "code", "{ext}");
+        }
+        for ext in [".json", ".xml", ".ini", ".cfg", ".conf", ".yaml", ".yml", ".toml"] {
+            assert_eq!(assoc::category(ext), "data", "{ext}");
+        }
+        for ext in [".txt", ".log", ".csv"] {
+            assert_eq!(assoc::category(ext), "doc", "{ext}");
+        }
+    }
+
+    #[test]
+    fn progids_are_distinct_and_use_the_expected_prefix() {
+        let mut seen = Vec::new();
+        for (_, progid, desc) in assoc::PROGIDS {
+            assert!(progid.starts_with("rNotepad."), "{progid}");
+            assert!(!desc.is_empty());
+            assert!(!seen.contains(&progid), "duplicate {progid}");
+            seen.push(progid);
+        }
+        assert_eq!(seen.len(), 4);
+    }
+}
