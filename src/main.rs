@@ -611,15 +611,16 @@ fn set_app_icon(window: &Window) {
     }
 }
 
-/// System-level file associations (HKLM\Software\Classes). Writing needs elevation,
-/// so the UI re-launches this exe with `--assoc-apply` under a UAC prompt.
+/// File associations: HKCU\Software\Classes (per-user, no elevation, wins over HKLM) and
+/// HKLM\Software\Classes (system-wide, written by re-launching this exe with `--assoc-apply`
+/// under a UAC prompt).
 #[cfg(windows)]
 mod assoc {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
-        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+        REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
+        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -693,12 +694,12 @@ mod assoc {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    unsafe fn create_key(sub: &str) -> Option<HKEY> {
+    unsafe fn create_key_in(root: HKEY, sub: &str) -> Option<HKEY> {
         let w = wide(sub);
         let mut h = HKEY::default();
         let r = unsafe {
             RegCreateKeyExW(
-                HKEY_LOCAL_MACHINE,
+                root,
                 PCWSTR(w.as_ptr()),
                 None,
                 PCWSTR::null(),
@@ -712,11 +713,11 @@ mod assoc {
         if r == ERROR_SUCCESS { Some(h) } else { None }
     }
 
-    unsafe fn open_key(sub: &str, write: bool) -> Option<HKEY> {
+    unsafe fn open_key_in(root: HKEY, sub: &str, write: bool) -> Option<HKEY> {
         let w = wide(sub);
         let mut h = HKEY::default();
         let access = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
-        let r = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(w.as_ptr()), None, access, &mut h) };
+        let r = unsafe { RegOpenKeyExW(root, PCWSTR(w.as_ptr()), None, access, &mut h) };
         if r == ERROR_SUCCESS { Some(h) } else { None }
     }
 
@@ -762,12 +763,13 @@ mod assoc {
             .unwrap_or_default()
     }
 
-    fn register_progid(lang: &str) {
+    fn register_progid(root: HKEY, lang: &str) {
         let exe = exe_path();
         let dir = ensure_icons();
         unsafe {
             for (cat, progid, _) in PROGIDS {
-                if let Some(h) = create_key(progid) {
+                let base = format!("{}{}", CLASSES, progid);
+                if let Some(h) = create_key_in(root, &base) {
                     set_sz(h, None, desc_for(cat, lang));
                     let _ = RegCloseKey(h);
                 }
@@ -775,21 +777,22 @@ mod assoc {
                     Some(d) => format!("\"{}\",0", d.join(format!("file_{cat}.ico")).display()),
                     None => format!("\"{}\",0", exe),
                 };
-                if let Some(h) = create_key(&format!("{progid}\\DefaultIcon")) {
+                if let Some(h) = create_key_in(root, &format!("{}\\DefaultIcon", base)) {
                     set_sz(h, None, &icon);
                     let _ = RegCloseKey(h);
                 }
-                if let Some(h) = create_key(&format!("{progid}\\shell\\open\\command")) {
+                if let Some(h) = create_key_in(root, &format!("{}\\shell\\open\\command", base)) {
                     set_sz(h, None, &format!("\"{}\" \"%1\"", exe));
                     let _ = RegCloseKey(h);
                 }
             }
-            if let Some(h) = create_key("Applications\\rNotepad.exe\\shell\\open\\command") {
-                set_sz(h, None, &format!("\"{}\" \"%1\"", exe));
+            let app = format!("{}Applications\\rNotepad.exe", CLASSES);
+            if let Some(h) = create_key_in(root, &app) {
+                set_sz(h, Some("FriendlyAppName"), "rNotepad");
                 let _ = RegCloseKey(h);
             }
-            if let Some(h) = create_key("Applications\\rNotepad.exe") {
-                set_sz(h, Some("FriendlyAppName"), "rNotepad");
+            if let Some(h) = create_key_in(root, &format!("{}\\shell\\open\\command", app)) {
+                set_sz(h, None, &format!("\"{}\" \"%1\"", exe));
                 let _ = RegCloseKey(h);
             }
         }
@@ -806,22 +809,30 @@ mod assoc {
         Some(e)
     }
 
+    /// Effective mapping: HKCU\Software\Classes wins over HKLM\Software\Classes.
     pub fn is_associated(ext: &str) -> bool {
         let Some(ext) = normalize_ext(ext) else { return false };
-        unsafe {
-            let Some(h) = open_key(&format!("{}{}", CLASSES, ext), false) else {
-                return false;
-            };
-            let val = get_sz(h, None);
-            let _ = RegCloseKey(h);
-            val.as_deref() == Some(progid_for(&ext))
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            unsafe {
+                let Some(h) = open_key_in(root, &format!("{}{}", CLASSES, ext), false) else {
+                    continue;
+                };
+                let val = get_sz(h, None);
+                let _ = RegCloseKey(h);
+                if let Some(v) = val {
+                    if !v.is_empty() {
+                        return v == progid_for(&ext);
+                    }
+                }
+            }
         }
+        false
     }
 
-    /// Must run elevated: associates every extension in `on`, and removes our
-    /// ProgID from the remaining extensions in `all`.
-    pub fn apply(all: &[String], on: &[String], lang: &str) -> bool {
-        register_progid(lang);
+    /// Associates every extension in `on`, and removes our ProgID from the remaining
+    /// extensions in `all`, under the given registry root.
+    fn apply_in(root: HKEY, all: &[String], on: &[String], lang: &str) -> bool {
+        register_progid(root, lang);
         let on_set: Vec<String> = on.iter().filter_map(|e| normalize_ext(e)).collect();
         let all_set: Vec<String> = all.iter().filter_map(|e| normalize_ext(e)).collect();
         let mut ok = true;
@@ -830,10 +841,10 @@ mod assoc {
                 let sub = format!("{}{}", CLASSES, ext);
                 let pid = progid_for(ext);
                 if on_set.contains(ext) {
-                    if let Some(h) = create_key(&sub) {
+                    if let Some(h) = create_key_in(root, &sub) {
                         set_sz(h, None, pid);
                         let _ = RegCloseKey(h);
-                        if let Some(ow) = create_key(&format!("{}\\OpenWithProgids", sub)) {
+                        if let Some(ow) = create_key_in(root, &format!("{}\\OpenWithProgids", sub)) {
                             set_sz(ow, Some(pid), "");
                             let _ = RegCloseKey(ow);
                         }
@@ -841,7 +852,7 @@ mod assoc {
                         ok = false;
                     }
                 } else {
-                    if let Some(h) = open_key(&sub, true) {
+                    if let Some(h) = open_key_in(root, &sub, true) {
                         if let Some(cur) = get_sz(h, None) {
                             if cur.starts_with("rNotepad.") {
                                 let _ = RegDeleteValueW(h, PCWSTR::null());
@@ -849,7 +860,7 @@ mod assoc {
                         }
                         let _ = RegCloseKey(h);
                     }
-                    if let Some(ow) = open_key(&format!("{}\\OpenWithProgids", sub), true) {
+                    if let Some(ow) = open_key_in(root, &format!("{}\\OpenWithProgids", sub), true) {
                         for (_, progid, _) in PROGIDS {
                             let pw = wide(progid);
                             let _ = RegDeleteValueW(ow, PCWSTR(pw.as_ptr()));
@@ -859,6 +870,27 @@ mod assoc {
                 }
             }
             let _ = SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+        ok
+    }
+
+    /// Per-user associations (HKCU\Software\Classes): no elevation, takes effect at once
+    /// and overrides machine-wide or legacy per-user mappings.
+    pub fn apply_user(all: &[String], on: &[String], lang: &str) -> bool {
+        apply_in(HKEY_CURRENT_USER, all, on, lang)
+    }
+
+    /// Must run elevated: system-wide associations (HKLM\Software\Classes). Also removes
+    /// the stray keys older builds wrote directly under HKLM.
+    pub fn apply(all: &[String], on: &[String], lang: &str) -> bool {
+        let ok = apply_in(HKEY_LOCAL_MACHINE, all, on, lang);
+        unsafe {
+            for (_, progid, _) in PROGIDS {
+                let w = wide(progid);
+                let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(w.as_ptr()));
+            }
+            let w = wide("Applications\\rNotepad.exe");
+            let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(w.as_ptr()));
         }
         ok
     }
@@ -895,6 +927,11 @@ fn assoc_apply(all: &[String], on: &[String], lang: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn assoc_apply_user(all: &[String], on: &[String], lang: &str) -> bool {
+    assoc::apply_user(all, on, lang)
+}
+
+#[cfg(windows)]
 fn assoc_launch_elevated(all: &[String], on: &[String], lang: &str) -> bool {
     assoc::launch_elevated(all, on, lang)
 }
@@ -918,14 +955,20 @@ fn assoc_apply(_all: &[String], _on: &[String], _lang: &str) -> bool {
 }
 
 #[cfg(not(windows))]
+fn assoc_apply_user(_all: &[String], _on: &[String], _lang: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 fn assoc_launch_elevated(_all: &[String], _on: &[String], _lang: &str) -> bool {
     false
 }
 
 fn main() -> wry::Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if raw_args.first().map(|s| s.as_str()) == Some("--assoc-apply") {
-        // Elevated helper mode: write HKLM associations and exit without a window.
+    let first = raw_args.first().map(|s| s.as_str());
+    if first == Some("--assoc-apply") || first == Some("--assoc-user") {
+        // Helper modes: write HKLM (elevated) or HKCU associations and exit without a window.
         let split = |s: Option<&String>| -> Vec<String> {
             s.map(|v| v.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
                 .unwrap_or_default()
@@ -933,7 +976,11 @@ fn main() -> wry::Result<()> {
         let all = split(raw_args.get(1));
         let on = split(raw_args.get(2));
         let lang = raw_args.get(3).map(|s| s.as_str()).unwrap_or("zh");
-        assoc_apply(&all, &on, lang);
+        if first == Some("--assoc-apply") {
+            assoc_apply(&all, &on, lang);
+        } else {
+            assoc_apply_user(&all, &on, lang);
+        }
         return Ok(());
     }
     assoc_ensure_icons();
@@ -1324,10 +1371,11 @@ fn main() -> wry::Result<()> {
                     let all = list("all");
                     let on = list("on");
                     let lang = lang_of(&payload);
+                    let user_ok = assoc_apply_user(&all, &on, lang);
                     let ok = assoc_launch_elevated(&all, &on, lang);
                     send_to_js(
                         &ipc_slot,
-                        &json!({"type": "assocApply", "reqId": req_id, "ok": ok}),
+                        &json!({"type": "assocApply", "reqId": req_id, "ok": ok, "user": user_ok}),
                     );
                 }
                 "alwaysOnTop" => {
