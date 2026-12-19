@@ -21,6 +21,7 @@ use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
+const I18N_JS: &str = include_str!("../ui/i18n.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 
 fn build_html(store_json: &str) -> String {
@@ -30,10 +31,20 @@ fn build_html(store_json: &str) -> String {
     INDEX_HTML
         .replace("/*__STYLE__*/", STYLE_CSS)
         .replace("/*__MARKDOWN_JS__*/", MARKDOWN_JS)
+        .replace("/*__I18N__*/", I18N_JS)
         .replace("/*__STORE__*/", &safe_store)
         .replace("/*__SYS_ACCENT__*/", &format!("\"{}\"", sys_accent))
         .replace("/*__VERSION__*/", &format!("\"{}\"", env!("CARGO_PKG_VERSION")))
         .replace("/*__APP_JS__*/", APP_JS)
+}
+
+/// UI language sent by the front end ("zh" | "en" | "ja"), used for native dialog labels.
+fn lang_of(payload: &serde_json::Value) -> &'static str {
+    match payload.get("lang").and_then(|x| x.as_str()).unwrap_or("zh") {
+        "en" => "en",
+        "ja" => "ja",
+        _ => "zh",
+    }
 }
 
 /// WebView2 keeps its profile (cache, GPU data, ...) here instead of next to
@@ -620,6 +631,26 @@ mod assoc {
         ("code", "rNotepad.code", "rNotepad 代码文件"),
         ("data", "rNotepad.data", "rNotepad 数据文件"),
     ];
+
+    /// Localized ProgID description shown in Windows "Open with" lists.
+    pub fn desc_for(cat: &str, lang: &str) -> &'static str {
+        match (lang, cat) {
+            ("en", "doc") => "rNotepad Text Document",
+            ("en", "md") => "rNotepad Markdown Document",
+            ("en", "code") => "rNotepad Code File",
+            ("en", "data") => "rNotepad Data File",
+            ("ja", "doc") => "rNotepad テキスト ドキュメント",
+            ("ja", "md") => "rNotepad Markdown ドキュメント",
+            ("ja", "code") => "rNotepad コード ファイル",
+            ("ja", "data") => "rNotepad データ ファイル",
+            _ => match cat {
+                "doc" => "rNotepad 文本文档",
+                "md" => "rNotepad Markdown 文档",
+                "code" => "rNotepad 代码文件",
+                _ => "rNotepad 数据文件",
+            },
+        }
+    }
     const ICON_BYTES: [(&str, &[u8]); 4] = [
         ("doc", include_bytes!("../assets/file_doc.ico")),
         ("md", include_bytes!("../assets/file_md.ico")),
@@ -731,13 +762,13 @@ mod assoc {
             .unwrap_or_default()
     }
 
-    fn register_progid() {
+    fn register_progid(lang: &str) {
         let exe = exe_path();
         let dir = ensure_icons();
         unsafe {
-            for (cat, progid, desc) in PROGIDS {
+            for (cat, progid, _) in PROGIDS {
                 if let Some(h) = create_key(progid) {
-                    set_sz(h, None, desc);
+                    set_sz(h, None, desc_for(cat, lang));
                     let _ = RegCloseKey(h);
                 }
                 let icon = match &dir {
@@ -789,8 +820,8 @@ mod assoc {
 
     /// Must run elevated: associates every extension in `on`, and removes our
     /// ProgID from the remaining extensions in `all`.
-    pub fn apply(all: &[String], on: &[String]) -> bool {
-        register_progid();
+    pub fn apply(all: &[String], on: &[String], lang: &str) -> bool {
+        register_progid(lang);
         let on_set: Vec<String> = on.iter().filter_map(|e| normalize_ext(e)).collect();
         let all_set: Vec<String> = all.iter().filter_map(|e| normalize_ext(e)).collect();
         let mut ok = true;
@@ -833,9 +864,9 @@ mod assoc {
     }
 
     /// Re-launch this exe elevated (`runas`) to write the HKLM associations.
-    pub fn launch_elevated(all: &[String], on: &[String]) -> bool {
+    pub fn launch_elevated(all: &[String], on: &[String], lang: &str) -> bool {
         let exe = exe_path();
-        let params = format!("--assoc-apply \"{}\" \"{}\"", all.join(","), on.join(","));
+        let params = format!("--assoc-apply \"{}\" \"{}\" \"{}\"", all.join(","), on.join(","), lang);
         let wexe = wide(&exe);
         let wparams = wide(&params);
         let wrunas = wide("runas");
@@ -859,13 +890,13 @@ fn assoc_is_associated(ext: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn assoc_apply(all: &[String], on: &[String]) -> bool {
-    assoc::apply(all, on)
+fn assoc_apply(all: &[String], on: &[String], lang: &str) -> bool {
+    assoc::apply(all, on, lang)
 }
 
 #[cfg(windows)]
-fn assoc_launch_elevated(all: &[String], on: &[String]) -> bool {
-    assoc::launch_elevated(all, on)
+fn assoc_launch_elevated(all: &[String], on: &[String], lang: &str) -> bool {
+    assoc::launch_elevated(all, on, lang)
 }
 
 #[cfg(windows)]
@@ -882,12 +913,12 @@ fn assoc_is_associated(_ext: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn assoc_apply(_all: &[String], _on: &[String]) -> bool {
+fn assoc_apply(_all: &[String], _on: &[String], _lang: &str) -> bool {
     false
 }
 
 #[cfg(not(windows))]
-fn assoc_launch_elevated(_all: &[String], _on: &[String]) -> bool {
+fn assoc_launch_elevated(_all: &[String], _on: &[String], _lang: &str) -> bool {
     false
 }
 
@@ -901,7 +932,8 @@ fn main() -> wry::Result<()> {
         };
         let all = split(raw_args.get(1));
         let on = split(raw_args.get(2));
-        assoc_apply(&all, &on);
+        let lang = raw_args.get(3).map(|s| s.as_str()).unwrap_or("zh");
+        assoc_apply(&all, &on, lang);
         return Ok(());
     }
     assoc_ensure_icons();
@@ -1025,10 +1057,15 @@ fn main() -> wry::Result<()> {
                     );
                 }
                 "open" => {
+                    let (f_supported, f_all) = match lang_of(&payload) {
+                        "en" => ("Supported files", "All files"),
+                        "ja" => ("対応ファイル", "すべてのファイル"),
+                        _ => ("支持的文件", "所有文件"),
+                    };
                     let files = rfd::FileDialog::new()
-                        .add_filter("支持的文件", &["md", "markdown", "mdown", "mkd", "txt", "log", "json", "xml", "yaml", "yml", "toml", "ini", "csv", "js", "ts", "css", "html", "rs", "py", "c", "h", "cpp"])
+                        .add_filter(f_supported, &["md", "markdown", "mdown", "mkd", "txt", "log", "json", "xml", "yaml", "yml", "toml", "ini", "csv", "js", "ts", "css", "html", "rs", "py", "c", "h", "cpp"])
                         .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
-                        .add_filter("所有文件", &["*"])
+                        .add_filter(f_all, &["*"])
                         .pick_files();
                     if let Some(paths) = files {
                         let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
@@ -1073,10 +1110,15 @@ fn main() -> wry::Result<()> {
                         payload.get("path").and_then(|x| x.as_str()).map(PathBuf::from)
                     };
                     if path.is_none() {
+                        let (f_text, f_all) = match lang_of(&payload) {
+                            "en" => ("Text files", "All files"),
+                            "ja" => ("テキストファイル", "すべてのファイル"),
+                            _ => ("文本文件", "所有文件"),
+                        };
                         path = rfd::FileDialog::new()
                             .add_filter("Markdown", &["md"])
-                            .add_filter("文本文件", &["txt"])
-                            .add_filter("所有文件", &["*"])
+                            .add_filter(f_text, &["txt"])
+                            .add_filter(f_all, &["*"])
                             .set_file_name(&default_name)
                             .save_file();
                     }
@@ -1113,7 +1155,7 @@ fn main() -> wry::Result<()> {
                                 Err(e) => Err(format!("{}", e)),
                             }
                         }
-                        _ => Err("无效的文件名".to_string()),
+                        _ => Err("invalid_name".to_string()),
                     };
                     match result {
                         Ok(p) => send_to_js(
@@ -1281,7 +1323,8 @@ fn main() -> wry::Result<()> {
                     };
                     let all = list("all");
                     let on = list("on");
-                    let ok = assoc_launch_elevated(&all, &on);
+                    let lang = lang_of(&payload);
+                    let ok = assoc_launch_elevated(&all, &on, lang);
                     send_to_js(
                         &ipc_slot,
                         &json!({"type": "assocApply", "reqId": req_id, "ok": ok}),

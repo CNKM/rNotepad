@@ -1,5 +1,7 @@
 # rNotepad
 
+简体中文 | [English](README.en.md) | [日本語](README.ja.md)
+
 轻量的 Windows 桌面文本 / Markdown / HTML 编辑器，使用 Rust + WebView2 实现，发布为单个 `rNotepad.exe`，无需安装。
 
 ## 截图
@@ -43,6 +45,7 @@
 - 毛玻璃（背景模糊）半透明窗口，透明度滑杆 30%–100%，100% 恢复完全不透明
 - 主题：深色 / 浅色 / 跟随系统；强调色可自定义
 - 界面字体与字号（10–24）
+- 界面语言：简体中文 / English / 日本語（设置 → 常规 → 语言，切换即时生效）
 - 窗口位置与大小记忆（默认）/ 桌面居中；「总在顶层」开关；全屏（`F11`）
 
 ### 系统集成
@@ -108,6 +111,7 @@ build.rs         把 assets/rnotepad.ico 转成 .res 并注入图标与版本资
 ui/index.html    页面骨架（构建时内嵌 CSS / JS / 设置快照 / 版本号）
 ui/style.css     样式（主题变量、毛玻璃、布局）
 ui/markdown.js   自包含 GFM Markdown 渲染器
+ui/i18n.js       界面翻译词典（English / 日本語）
 ui/app.js        前端逻辑：标签、编辑器、预览、查找替换、设置、菜单、快捷键
 assets/          图标资源（rnotepad.ico 及文件类型图标、48×48 RGBA 窗口图标）
 dist/            发布产物目录（不纳入版本管理）

@@ -75,7 +75,7 @@
     showStatusBar: true, smartCopy: false, rememberFiles: false, exitWhenLastTabClosed: true,
     opacity: 1, recent: [],
     uiFontFamily: 'Segoe UI', uiFontSize: 14, windowStart: 'remember', alwaysOnTop: false,
-    htmlPreviewScripts: true
+    htmlPreviewScripts: true, lang: 'zh'
   };
   var FONTS = ['Consolas', 'Cascadia Mono', 'Courier New', 'Lucida Console', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'SimSun', 'KaiTi'];
   var UI_FONTS = ['Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'SimSun', 'KaiTi', 'Consolas', 'Cascadia Mono'];
@@ -122,6 +122,46 @@
     } catch (e) {}
   }
   function saveSettings() { try { storeSet('rnotepad.settings.v1', JSON.stringify(state.settings)); } catch (e) {} }
+
+  // ================= i18n (zh / en / ja) =================
+  var I18N = window.__i18n || {};
+  function tr(s) {
+    var lang = (state.settings && state.settings.lang) || 'zh';
+    if (lang === 'zh') return s;
+    var m = I18N[lang];
+    return (m && Object.prototype.hasOwnProperty.call(m, s) && m[s]) || s;
+  }
+  function trf(s) {
+    var out = tr(s);
+    for (var i = 1; i < arguments.length; i++) out = out.split('{' + (i - 1) + '}').join(String(arguments[i]));
+    return out;
+  }
+  function applyI18n() {
+    var els = document.querySelectorAll('[data-i18n]');
+    for (var i = 0; i < els.length; i++) els[i].textContent = tr(els[i].getAttribute('data-i18n'));
+    var ts = document.querySelectorAll('[data-i18n-title]');
+    for (var j = 0; j < ts.length; j++) ts[j].title = tr(ts[j].getAttribute('data-i18n-title'));
+    var ps = document.querySelectorAll('[data-i18n-placeholder]');
+    for (var k = 0; k < ps.length; k++) ps[k].placeholder = tr(ps[k].getAttribute('data-i18n-placeholder'));
+  }
+  function applyLanguage() {
+    applyI18n();
+    buildMdToolbar();
+    state.tabs.forEach(function (tb) {
+      if (!tb.path && (tb.name === '无标题' || tb.name === 'Untitled' || tb.name === '無題')) tb.name = tr('无标题');
+    });
+    renderTabs();
+    applyTabToUi();
+    updateStatusBar();
+    updateTitle();
+    var sm = modalLayer.querySelector('.modal.settings');
+    if (sm) {
+      var active = sm.querySelector('.settings-nav-item.active');
+      var tabId = active ? active.getAttribute('data-tab') : 'general';
+      closeModal();
+      openSettings(tabId);
+    }
+  }
 
   // ================= host bridge =================
   function host(msg) { try { window.ipc.postMessage(JSON.stringify(msg)); } catch (e) { console.error(e); } }
@@ -189,7 +229,7 @@
     state.maximized = !!maximized;
     document.body.classList.toggle('maximized', !!maximized);
     var btn = $('winMax');
-    if (btn) { btn.title = maximized ? '向下还原' : '最大化'; btn.innerHTML = maximized ? ICON_RESTORE : ICON_MAX; }
+    if (btn) { btn.title = maximized ? tr('向下还原') : tr('最大化'); btn.innerHTML = maximized ? ICON_RESTORE : ICON_MAX; }
   }
   function applyOpacity(value) {
     var v = clamp(parseFloat(value) || 1, 0.3, 1);
@@ -218,7 +258,7 @@
     return {
       id: 't' + (++state.tabSeq),
       path: path,
-      name: opts.name || (path ? basename(path) : '无标题'),
+      name: opts.name || (path ? basename(path) : tr('无标题')),
       kind: opts.kind || (path && isMdPath(path) ? 'md' : (path && isHtmlPath(path) ? 'html' : 'text')),
       text: opts.text != null ? opts.text : '',
       savedText: opts.text != null ? opts.text : '',
@@ -282,7 +322,7 @@
   }
 
   function newUntitledTab(activate) {
-    var tab = createTabObject({ name: '无标题', kind: 'text', text: '' });
+    var tab = createTabObject({ name: tr('无标题'), kind: 'text', text: '' });
     state.tabs.push(tab);
     if (activate !== false) {
       storeActiveUiState();
@@ -302,7 +342,7 @@
       for (var i = 0; i < state.tabs.length; i++) {
         if (state.tabs[i].path && state.tabs[i].path.toLowerCase() === String(p).toLowerCase()) { existing = state.tabs[i]; break; }
       }
-      if (existing) { showToast('文件已经打开！'); if (!firstNew) firstNew = existing; return; }
+      if (existing) { showToast(tr('文件已经打开！')); if (!firstNew) firstNew = existing; return; }
       var tab = createTabObject({ path: p });
       state.tabs.push(tab);
       if (!firstNew) firstNew = tab;
@@ -329,7 +369,7 @@
         if (tab.id === state.activeId) applyTabToUi(); else renderTabs();
         scheduleSessionSave();
       } else if (res.type === 'fileError') {
-        showErrorDialog('文件打开错误', '抱歉，文件 "' + tab.path + '" 无法打开：' + res.error);
+        showErrorDialog(tr('文件打开错误'), trf('抱歉，文件 "{0}" 无法打开：{1}', tab.path, res.error));
         state.tabs = state.tabs.filter(function (t) { return t.id !== tab.id; });
         if (state.activeId === tab.id) {
           state.activeId = null;
@@ -352,7 +392,8 @@
       content: content,
       encoding: tab.encoding,
       lineEnding: tab.lineEnding,
-      defaultName: tab.name || 'untitled.txt'
+      defaultName: tab.name || 'untitled.txt',
+      lang: state.settings.lang
     }, function (res) {
       tab._saving = false;
       if (res.type === 'saved') {
@@ -374,12 +415,12 @@
           refreshActiveChrome();
         }
         renderTabs();
-        showToast('已保存');
+        showToast(tr('已保存'));
         if (tab._afterSave) { var f = tab._afterSave; tab._afterSave = null; tab._afterSaveCancel = null; f(); }
       } else if (res.type === 'saveCanceled') {
         if (tab._afterSaveCancel) { var c = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c(); }
       } else if (res.type === 'saveError') {
-        showErrorDialog('文件保存错误', '抱歉，文件 "' + res.path + '" 无法保存：' + res.error);
+        showErrorDialog(tr('文件保存错误'), trf('抱歉，文件 "{0}" 无法保存：{1}', res.path, res.error));
         if (tab._afterSaveCancel) { var c2 = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c2(); }
       }
     });
@@ -403,11 +444,11 @@
     if (!tab) return;
     if (tab.dirty && !tab.path) {
       showDialog({
-        title: '是否保存更改？', body: '是否保存对 “' + tab.name + '” 的更改？',
+        title: tr('是否保存更改？'), body: trf('是否保存对 “{0}” 的更改？', tab.name),
         buttons: [
-          { label: '保存', primary: true, onClick: function () { tab._afterSave = function () { reallyCloseTab(id); }; tab._afterSaveCancel = null; saveTab(tab); } },
-          { label: '不保存', onClick: function () { reallyCloseTab(id); } },
-          { label: '取消', onClick: function () {} }
+          { label: tr('保存'), primary: true, onClick: function () { tab._afterSave = function () { reallyCloseTab(id); }; tab._afterSaveCancel = null; saveTab(tab); } },
+          { label: tr('不保存'), onClick: function () { reallyCloseTab(id); } },
+          { label: tr('取消'), onClick: function () {} }
         ]
       });
       return;
@@ -445,10 +486,10 @@
     }
     if (hasUnsavedUntitled) {
       showDialog({
-        title: '关闭未保存的标签', body: '有未保存的新建标签，确定要关闭吗？',
+        title: tr('关闭未保存的标签'), body: tr('有未保存的新建标签，确定要关闭吗？'),
         buttons: [
-          { label: '关闭并放弃', primary: true, onClick: doClose },
-          { label: '取消', onClick: function () {} }
+          { label: tr('关闭并放弃'), primary: true, onClick: doClose },
+          { label: tr('取消'), onClick: function () {} }
         ]
       });
     } else doClose();
@@ -498,14 +539,14 @@
       stZoom.textContent = '';
       return;
     }
-    stPath.textContent = tab.path || '未保存';
+    stPath.textContent = tab.path || tr('未保存');
     stEncoding.textContent = encLabel(tab.encoding);
     stEol.textContent = eolLabel(tab.lineEnding);
     stZoom.textContent = Math.round(tab.zoom * 100) + '%';
     if (tab.kind === 'text') {
       var lc = lineColAt(tab.text, textEditor.selectionStart);
       var sel = textEditor.selectionEnd - textEditor.selectionStart;
-      stLnCol.textContent = 'Ln ' + lc.line + ', Col ' + lc.col + (sel > 0 ? ' (' + sel + ' 已选)' : '');
+      stLnCol.textContent = 'Ln ' + lc.line + ', Col ' + lc.col + (sel > 0 ? trf(' ({0} 已选)', sel) : '');
     } else if (tab.mode === 'split') {
       var lc2 = lineColAt(tab.text, sourceEditorEl.selectionStart);
       stLnCol.textContent = 'Ln ' + lc2.line + ', Col ' + lc2.col;
@@ -513,9 +554,9 @@
       stLnCol.textContent = '';
     }
     stModified.classList.toggle('hidden', !tab.dirty);
-    stModified.textContent = '已修改';
+    stModified.textContent = tr('已修改');
     stExternal.classList.toggle('hidden', !tab.external);
-    stExternal.textContent = tab.external === 'missing' ? '文件已移动、重命名或删除' : '文件已被外部修改';
+    stExternal.textContent = tab.external === 'missing' ? tr('文件已移动、重命名或删除') : tr('文件已被外部修改');
   }
 
   function lineColAt(text, pos) {
@@ -577,9 +618,9 @@
     renderMdContent(tab);
     updateMdToolbarVisibility();
     var labels = tab.kind === 'html'
-      ? { viewer: '预览', inplace: '源码编辑', split: '分屏编辑' }
-      : { viewer: '阅读', inplace: '就地编辑', split: '分屏编辑' };
-    modeBadgeEl.textContent = labels[tab.mode] || '阅读';
+      ? { viewer: tr('预览'), inplace: tr('源码编辑'), split: tr('分屏编辑') }
+      : { viewer: tr('阅读'), inplace: tr('就地编辑'), split: tr('分屏编辑') };
+    modeBadgeEl.textContent = labels[tab.mode] || tr('阅读');
     modeBadgeEl.classList.toggle('hidden', tab.mode === 'viewer');
     modeBadgeEl.classList.toggle('editing', tab.mode !== 'viewer');
     if (tab.mode !== 'split') {
@@ -770,7 +811,7 @@
     if (end < 0) end = text.length;
     var lineText = text.slice(start, end) + (end < text.length ? '\n' : '');
     host({ cmd: 'clipboardSet', text: lineText });
-    showToast('已复制当前行');
+    showToast(tr('已复制当前行'));
   });
 
   document.addEventListener('selectionchange', function () {
@@ -844,7 +885,7 @@
     contentEl.classList.remove('html-mode');
     if (!tab.text.trim()) {
       state.headings = [];
-      contentEl.innerHTML = '<div class="empty-hint">空 Markdown 文档 · 右键进入编辑（F2 就地编辑 / F3 分屏编辑）</div>';
+      contentEl.innerHTML = '<div class="empty-hint">' + escapeHtml(tr('空 Markdown 文档 · 右键进入编辑（F2 就地编辑 / F3 分屏编辑）')) + '</div>';
       contentEl.classList.toggle('editing', tab.mode === 'inplace');
       buildOutline();
       updateStatusBar();
@@ -918,7 +959,7 @@
     if (!tab.text.trim()) {
       viewerEl.classList.remove('html-mode');
       contentEl.classList.remove('html-mode', 'editing');
-      contentEl.innerHTML = '<div class="empty-hint">HTML 文档为空</div>';
+      contentEl.innerHTML = '<div class="empty-hint">' + escapeHtml(tr('HTML 文档为空')) + '</div>';
       buildOutline();
       updateStatusBar();
       return;
@@ -972,7 +1013,7 @@
     if (!state.headings.length) {
       var empty = document.createElement('div');
       empty.className = 'toc-empty';
-      empty.textContent = activeTab() && activeTab().text.trim() ? '本文档没有大纲' : '暂无内容';
+      empty.textContent = activeTab() && activeTab().text.trim() ? tr('本文档没有大纲') : tr('暂无内容');
       outlineEl.appendChild(empty);
       return;
     }
@@ -1052,8 +1093,8 @@
     if (state.editingBlock) state.editingBlock = null;
     tab.mode = mode;
     applyTabToUi();
-    if (mode === 'inplace') showToast(tab.kind === 'html' ? '已进入源码编辑模式：直接修改 HTML 源码，Esc / F2 退出' : '已进入就地编辑模式：点击内容块编辑，Esc / F2 退出');
-    else if (mode === 'split') { sourceEditorEl.focus(); showToast('已进入分屏编辑模式：左侧源码、右侧实时预览，Esc / F3 退出'); }
+    if (mode === 'inplace') showToast(tab.kind === 'html' ? tr('已进入源码编辑模式：直接修改 HTML 源码，Esc / F2 退出') : tr('已进入就地编辑模式：点击内容块编辑，Esc / F2 退出'));
+    else if (mode === 'split') { sourceEditorEl.focus(); showToast(tr('已进入分屏编辑模式：左侧源码、右侧实时预览，Esc / F3 退出')); }
     scheduleSessionSave();
   }
 
@@ -1172,7 +1213,7 @@
 
   function openRelative(rel) {
     var tab = activeTab();
-    if (!tab || !tab.path) { showToast('无法解析相对链接'); return; }
+    if (!tab || !tab.path) { showToast(tr('无法解析相对链接')); return; }
     var base = tab.path.replace(/[\\/][^\\/]*$/, '');
     var parts = (base + '\\' + rel.replace(/\//g, '\\')).split('\\');
     var out = [];
@@ -1237,20 +1278,20 @@
 
   // --- markdown toolbar ---
   var MD_TOOLBAR_DEFS = [
-    { label: 'B', title: '粗体', fn: function () { mdWrap('**', '**', '粗体文本'); } },
-    { label: 'I', title: '斜体', fn: function () { mdWrap('*', '*', '斜体文本'); } },
-    { label: 'S', title: '删除线', fn: function () { mdWrap('~~', '~~', '删除线文本'); } },
+    { label: 'B', title: '粗体', fn: function () { mdWrap('**', '**', tr('粗体文本')); } },
+    { label: 'I', title: '斜体', fn: function () { mdWrap('*', '*', tr('斜体文本')); } },
+    { label: 'S', title: '删除线', fn: function () { mdWrap('~~', '~~', tr('删除线文本')); } },
     { label: 'H1', title: '一级标题', fn: function () { mdLinePrefix('# '); } },
     { label: 'H2', title: '二级标题', fn: function () { mdLinePrefix('## '); } },
     { label: 'H3', title: '三级标题', fn: function () { mdLinePrefix('### '); } },
     { label: '❝', title: '引用', fn: function () { mdLinePrefix('> '); } },
-    { label: '</>', title: '行内代码', fn: function () { mdWrap('`', '`', '代码'); } },
-    { label: '▤', title: '代码块', fn: function () { mdInsertBlock('```\n', '\n```', '代码'); } },
+    { label: '</>', title: '行内代码', fn: function () { mdWrap('`', '`', tr('代码')); } },
+    { label: '▤', title: '代码块', fn: function () { mdInsertBlock('```\n', '\n```', tr('代码')); } },
     { label: '•', title: '无序列表', fn: function () { mdLinePrefix('- '); } },
     { label: '☑', title: '任务列表', fn: function () { mdLinePrefix('- [ ] '); } },
-    { label: '🔗', title: '链接', fn: function () { mdWrap('[', '](url)', '链接文本'); } },
-    { label: '🖼', title: '图片', fn: function () { mdWrap('![', '](path)', '图片描述'); } },
-    { label: '▦', title: '表格', fn: function () { mdInsertBlock('', '', '| 列1 | 列2 |\n| --- | --- |\n| 内容 | 内容 |'); } }
+    { label: '🔗', title: '链接', fn: function () { mdWrap('[', '](url)', tr('链接文本')); } },
+    { label: '🖼', title: '图片', fn: function () { mdWrap('![', '](path)', tr('图片描述')); } },
+    { label: '▦', title: '表格', fn: function () { mdInsertBlock('', '', tr('表格模板')); } }
   ];
 
   function buildMdToolbar() {
@@ -1258,7 +1299,7 @@
     MD_TOOLBAR_DEFS.forEach(function (def) {
       var b = document.createElement('button');
       b.className = 'md-tb-btn';
-      b.title = def.title;
+      b.title = tr(def.title);
       b.textContent = def.label;
       b.addEventListener('mousedown', function (e) { e.preventDefault(); });
       b.addEventListener('click', function () { def.fn(); });
@@ -1304,8 +1345,8 @@
   function openFindBar(replace) {
     var ta = getFindTextarea();
     var viewerMode = !ta && viewerFindActive();
-    if (!ta && !viewerMode) { showToast('当前视图不支持查找'); return; }
-    if (viewerMode && replace) { showToast('阅读视图不支持替换（按 F2 就地编辑或 F3 分屏）'); return; }
+    if (!ta && !viewerMode) { showToast(tr('当前视图不支持查找')); return; }
+    if (viewerMode && replace) { showToast(tr('阅读视图不支持替换（按 F2 就地编辑或 F3 分屏）')); return; }
     findState.open = true;
     findState.replace = !!replace && !!ta;
     findBarEl.classList.remove('hidden');
@@ -1326,7 +1367,7 @@
   function viewerFind(dir) {
     var q = findInput.value;
     if (!q) { findCountEl.textContent = ''; return; }
-    if (optRegex.checked) { showToast('阅读视图不支持正则查找，请按 F2/F3 进入编辑', 'err'); return; }
+    if (optRegex.checked) { showToast(tr('阅读视图不支持正则查找，请按 F2/F3 进入编辑'), 'err'); return; }
     var viewer = $('viewer');
     if (!viewer) return;
     var text = viewer.textContent || '';
@@ -1335,10 +1376,10 @@
     var re = new RegExp(pat, optMatchCase.checked ? 'g' : 'gi');
     var count = 0, m;
     while ((m = re.exec(text)) !== null) { count++; if (m[0].length === 0) re.lastIndex++; }
-    if (!count) { findCountEl.textContent = '未找到'; return; }
+    if (!count) { findCountEl.textContent = tr('未找到'); return; }
     var found = false;
     try { found = window.find(q, optMatchCase.checked, dir < 0, true, optWholeWord.checked, false, false); } catch (e) {}
-    if (!found) { findCountEl.textContent = '未找到'; return; }
+    if (!found) { findCountEl.textContent = tr('未找到'); return; }
     var idx = 1;
     try {
       var sel = window.getSelection();
@@ -1397,7 +1438,7 @@
     var text = ta.value;
     var opts = { matchCase: optMatchCase.checked, wholeWord: optWholeWord.checked, regex: optRegex.checked };
     var re;
-    try { re = buildFindRegex(query, opts); } catch (e) { return { error: '无效的正则表达式！' }; }
+    try { re = buildFindRegex(query, opts); } catch (e) { return { error: tr('无效的正则表达式！') }; }
     var out = [];
     var m;
     while ((m = re.exec(text)) !== null) {
@@ -1421,7 +1462,7 @@
     if (!findInput.value) { findCountEl.textContent = ''; return; }
     var matches = collectMatches(ta);
     if (matches.error) { findCountEl.textContent = matches.error; showToast(matches.error, 'err'); return; }
-    if (!matches.length) { findCountEl.textContent = '未找到'; return; }
+    if (!matches.length) { findCountEl.textContent = tr('未找到'); return; }
     var start = ta.selectionStart, end = ta.selectionEnd;
     var idx = -1;
     if (dir >= 0) {
@@ -1449,7 +1490,7 @@
     if (!ta) return;
     var matches = collectMatches(ta);
     if (matches.error) { findCountEl.textContent = matches.error; showToast(matches.error, 'err'); return; }
-    if (!matches.length) { findCountEl.textContent = '未找到'; return; }
+    if (!matches.length) { findCountEl.textContent = tr('未找到'); return; }
     var start = ta.selectionStart, end = ta.selectionEnd;
     var cur = null;
     for (var i = 0; i < matches.length; i++) {
@@ -1468,7 +1509,7 @@
     if (!ta) return;
     var matches = collectMatches(ta);
     if (matches.error) { findCountEl.textContent = matches.error; showToast(matches.error, 'err'); return; }
-    if (!matches.length) { findCountEl.textContent = '未找到'; return; }
+    if (!matches.length) { findCountEl.textContent = tr('未找到'); return; }
     var text = ta.value, out = '', last = 0;
     for (var i = 0; i < matches.length; i++) {
       var m = matches[i];
@@ -1478,7 +1519,7 @@
     out += text.slice(last);
     ta.value = out;
     ta.dispatchEvent(new Event('input', { bubbles: true }));
-    findCountEl.textContent = '已替换 ' + matches.length + ' 处';
+    findCountEl.textContent = trf('已替换 {0} 处', matches.length);
   }
 
   findInput.addEventListener('input', function () { if (findInput.value) findNext(1); else findCountEl.textContent = ''; });
@@ -1508,7 +1549,7 @@
   // ================= go to line =================
   function openGotoBar() {
     var ta = getFindTextarea();
-    if (!ta) { showToast(viewerFindActive() ? '阅读视图不支持转到行（按 F2/F3 进入编辑）' : '当前视图不支持转到行'); return; }
+    if (!ta) { showToast(viewerFindActive() ? tr('阅读视图不支持转到行（按 F2/F3 进入编辑）') : tr('当前视图不支持转到行')); return; }
     gotoBarEl.classList.remove('hidden');
     gotoInput.value = '';
     gotoInput.focus();
@@ -1517,11 +1558,11 @@
     var ta = getFindTextarea();
     if (!ta) return;
     var raw = gotoInput.value.trim();
-    if (!/^\d+$/.test(raw)) { showToast('只能输入数字！', 'err'); return; }
+    if (!/^\d+$/.test(raw)) { showToast(tr('只能输入数字！'), 'err'); return; }
     var lineNo = parseInt(raw, 10);
-    if (lineNo < 1) { showToast('只能输入数字！', 'err'); return; }
+    if (lineNo < 1) { showToast(tr('只能输入数字！'), 'err'); return; }
     var lines = ta.value.split('\n');
-    if (lineNo > lines.length) { showToast('行号超出了总行数！', 'err'); return; }
+    if (lineNo > lines.length) { showToast(tr('行号超出了总行数！'), 'err'); return; }
     var off = 0;
     for (var i = 0; i < lineNo - 1; i++) off += lines[i].length + 1;
     ta.focus();
@@ -1658,30 +1699,30 @@
   function showMainMenu(x, y) {
     var tab = activeTab();
     var items = [
-      { icon: ICON('plus'), label: '新建', kbd: 'Ctrl+N', action: function () { newUntitledTab(true); } },
-      { icon: ICON('app-window'), label: '新建窗口', action: function () { host({ cmd: 'newWindow' }); } },
-      { icon: ICON('folder-open'), label: '打开…', kbd: 'Ctrl+O', action: function () { host({ cmd: 'open' }); } },
-      { icon: ICON('history'), label: '最近打开', submenu: function () {
+      { icon: ICON('plus'), label: tr('新建'), kbd: 'Ctrl+N', action: function () { newUntitledTab(true); } },
+      { icon: ICON('app-window'), label: tr('新建窗口'), action: function () { host({ cmd: 'newWindow' }); } },
+      { icon: ICON('folder-open'), label: tr('打开…'), kbd: 'Ctrl+O', action: function () { host({ cmd: 'open', lang: state.settings.lang }); } },
+      { icon: ICON('history'), label: tr('最近打开'), submenu: function () {
           var r = state.settings.recent || [];
-          if (!r.length) return [{ label: '（空）', disabled: true }];
+          if (!r.length) return [{ label: tr('（空）'), disabled: true }];
           var sub = r.map(function (p) { return { label: basename(p) + '  —  ' + p, action: function () { openPaths([p]); } }; });
           sub.push({ sep: true });
-          sub.push({ label: '清除最近打开', action: function () { state.settings.recent = []; saveSettings(); showToast('已清除最近打开'); } });
+          sub.push({ label: tr('清除最近打开'), action: function () { state.settings.recent = []; saveSettings(); showToast(tr('已清除最近打开')); } });
           return sub;
         } },
       { sep: true },
-      { icon: ICON('save'), label: '保存', kbd: 'Ctrl+S', disabled: !tab, action: function () { if (tab) saveTab(tab); } },
-      { icon: ICON('save-all'), label: '全部保存', action: saveAll },
-      { icon: ICON('save'), label: '另存为…', kbd: 'Ctrl+Shift+S', disabled: !tab, action: function () { if (tab) saveTab(tab, { saveAs: true }); } },
+      { icon: ICON('save'), label: tr('保存'), kbd: 'Ctrl+S', disabled: !tab, action: function () { if (tab) saveTab(tab); } },
+      { icon: ICON('save-all'), label: tr('全部保存'), action: saveAll },
+      { icon: ICON('save'), label: tr('另存为…'), kbd: 'Ctrl+Shift+S', disabled: !tab, action: function () { if (tab) saveTab(tab, { saveAs: true }); } },
       { sep: true },
-      { icon: ICON('search'), label: '查找…', kbd: 'Ctrl+F', disabled: !getFindTextarea() && !viewerFindActive(), action: function () { openFindBar(false); } },
-      { icon: ICON('replace'), label: '替换…', kbd: 'Ctrl+H', disabled: !getFindTextarea(), action: function () { openFindBar(true); } },
-      { icon: ICON('arrow-right-to-line'), label: '转到行…', kbd: 'Ctrl+G', disabled: !getFindTextarea(), action: openGotoBar },
+      { icon: ICON('search'), label: tr('查找…'), kbd: 'Ctrl+F', disabled: !getFindTextarea() && !viewerFindActive(), action: function () { openFindBar(false); } },
+      { icon: ICON('replace'), label: tr('替换…'), kbd: 'Ctrl+H', disabled: !getFindTextarea(), action: function () { openFindBar(true); } },
+      { icon: ICON('arrow-right-to-line'), label: tr('转到行…'), kbd: 'Ctrl+G', disabled: !getFindTextarea(), action: openGotoBar },
       { sep: true },
-      { icon: ICON(state.fullscreen ? 'minimize' : 'maximize'), label: state.fullscreen ? '退出全屏' : '全屏', kbd: 'F11', action: toggleFullscreen },
-      { icon: ICON('settings'), label: '设置', action: function () { openSettings(); } },
+      { icon: ICON(state.fullscreen ? 'minimize' : 'maximize'), label: state.fullscreen ? tr('退出全屏') : tr('全屏'), kbd: 'F11', action: toggleFullscreen },
+      { icon: ICON('settings'), label: tr('设置'), action: function () { openSettings(); } },
       { sep: true },
-      { icon: ICON('x'), label: '退出', action: function () { window.__confirmClose(); } }
+      { icon: ICON('x'), label: tr('退出'), action: function () { window.__confirmClose(); } }
     ];
     showMenu(mainMenuEl, items, x, y);
   }
@@ -1689,14 +1730,14 @@
   function showTabContextMenu(tab, x, y) {
     var idx = state.tabs.indexOf(tab);
     var items = [
-      { label: '关闭', kbd: 'Ctrl+W', action: function () { closeTab(tab.id); } },
-      { label: '关闭其他', action: function () { closeMany(function (t) { return t.id !== tab.id; }); } },
-      { label: '关闭右侧', disabled: idx >= state.tabs.length - 1, action: function () { closeMany(function (t) { return state.tabs.indexOf(t) > idx; }); } },
-      { label: '关闭已保存', action: function () { closeMany(function (t) { return !t.dirty; }); } },
+      { label: tr('关闭'), kbd: 'Ctrl+W', action: function () { closeTab(tab.id); } },
+      { label: tr('关闭其他'), action: function () { closeMany(function (t) { return t.id !== tab.id; }); } },
+      { label: tr('关闭右侧'), disabled: idx >= state.tabs.length - 1, action: function () { closeMany(function (t) { return state.tabs.indexOf(t) > idx; }); } },
+      { label: tr('关闭已保存'), action: function () { closeMany(function (t) { return !t.dirty; }); } },
       { sep: true },
-      { label: '复制完整路径', disabled: !tab.path, action: function () { if (!tab.path) return; host({ cmd: 'clipboardSet', text: tab.path }); showToast('已复制'); } },
-      { label: '打开所在文件夹', disabled: !tab.path, action: function () { host({ cmd: 'revealPath', path: tab.path }); } },
-      { label: '重命名', disabled: !tab.path, action: function () { showRenameDialog(tab); } }
+      { label: tr('复制完整路径'), disabled: !tab.path, action: function () { if (!tab.path) return; host({ cmd: 'clipboardSet', text: tab.path }); showToast(tr('已复制')); } },
+      { label: tr('打开所在文件夹'), disabled: !tab.path, action: function () { host({ cmd: 'revealPath', path: tab.path }); } },
+      { label: tr('重命名'), disabled: !tab.path, action: function () { showRenameDialog(tab); } }
     ];
     showMenu(ctxMenuEl, items, x, y);
   }
@@ -1706,19 +1747,19 @@
     if (!tab || !isRichKind(tab.kind)) return;
     var items = [];
     if (tab.mode === 'viewer') {
-      items.push({ icon: ICON('square-pen'), label: '就地编辑', kbd: 'F2', action: function () { setMdMode('inplace'); } });
-      items.push({ icon: ICON('columns-2'), label: '分屏编辑', kbd: 'F3', action: function () { setMdMode('split'); } });
+      items.push({ icon: ICON('square-pen'), label: tr('就地编辑'), kbd: 'F2', action: function () { setMdMode('inplace'); } });
+      items.push({ icon: ICON('columns-2'), label: tr('分屏编辑'), kbd: 'F3', action: function () { setMdMode('split'); } });
     } else if (tab.mode === 'inplace') {
-      items.push({ icon: ICON('x'), label: '退出编辑', kbd: 'Esc / F2', action: function () { setMdMode('viewer'); } });
-      items.push({ icon: ICON('columns-2'), label: '分屏编辑', kbd: 'F3', action: function () { setMdMode('split'); } });
+      items.push({ icon: ICON('x'), label: tr('退出编辑'), kbd: 'Esc / F2', action: function () { setMdMode('viewer'); } });
+      items.push({ icon: ICON('columns-2'), label: tr('分屏编辑'), kbd: 'F3', action: function () { setMdMode('split'); } });
     } else {
-      items.push({ icon: ICON('x'), label: '退出编辑', kbd: 'Esc / F3', action: function () { setMdMode('viewer'); } });
-      items.push({ icon: ICON('square-pen'), label: '就地编辑', kbd: 'F2', action: function () { setMdMode('inplace'); } });
+      items.push({ icon: ICON('x'), label: tr('退出编辑'), kbd: 'Esc / F3', action: function () { setMdMode('viewer'); } });
+      items.push({ icon: ICON('square-pen'), label: tr('就地编辑'), kbd: 'F2', action: function () { setMdMode('inplace'); } });
     }
     items.push({ sep: true });
-    items.push({ icon: ICON('folder-open'), label: '打开文件', kbd: 'Ctrl+O', action: function () { host({ cmd: 'open' }); } });
-    items.push({ icon: ICON('save'), label: '保存', kbd: 'Ctrl+S', action: function () { saveTab(tab); } });
-    items.push({ icon: ICON('file-diff'), label: '预览文本更改', kbd: 'Alt+D', action: function () { openDiffViewer(tab); } });
+    items.push({ icon: ICON('folder-open'), label: tr('打开文件'), kbd: 'Ctrl+O', action: function () { host({ cmd: 'open', lang: state.settings.lang }); } });
+    items.push({ icon: ICON('save'), label: tr('保存'), kbd: 'Ctrl+S', action: function () { saveTab(tab); } });
+    items.push({ icon: ICON('file-diff'), label: tr('预览文本更改'), kbd: 'Alt+D', action: function () { openDiffViewer(tab); } });
     showMenu(ctxMenuEl, items, x, y);
   }
 
@@ -1726,19 +1767,19 @@
     var tab = activeTab();
     var sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
     var items = [
-      { icon: ICON('undo-2'), label: '撤销', kbd: 'Ctrl+Z', action: function () { ta.focus(); document.execCommand('undo'); } },
-      { icon: ICON('redo-2'), label: '重做', kbd: 'Ctrl+Y', action: function () { ta.focus(); document.execCommand('redo'); } },
+      { icon: ICON('undo-2'), label: tr('撤销'), kbd: 'Ctrl+Z', action: function () { ta.focus(); document.execCommand('undo'); } },
+      { icon: ICON('redo-2'), label: tr('重做'), kbd: 'Ctrl+Y', action: function () { ta.focus(); document.execCommand('redo'); } },
       { sep: true },
-      { icon: ICON('scissors'), label: '剪切', kbd: 'Ctrl+X', action: function () { doCut(ta); } },
-      { icon: ICON('copy'), label: '复制', kbd: 'Ctrl+C', action: function () { doCopy(ta); } },
-      { icon: ICON('clipboard'), label: '粘贴', kbd: 'Ctrl+V', action: function () { doPaste(ta); } },
+      { icon: ICON('scissors'), label: tr('剪切'), kbd: 'Ctrl+X', action: function () { doCut(ta); } },
+      { icon: ICON('copy'), label: tr('复制'), kbd: 'Ctrl+C', action: function () { doCopy(ta); } },
+      { icon: ICON('clipboard'), label: tr('粘贴'), kbd: 'Ctrl+V', action: function () { doPaste(ta); } },
       { sep: true },
-      { icon: ICON('box-select'), label: '全选', kbd: 'Ctrl+A', action: function () { ta.focus(); ta.select(); } },
+      { icon: ICON('box-select'), label: tr('全选'), kbd: 'Ctrl+A', action: function () { ta.focus(); ta.select(); } },
       { sep: true },
-      { icon: state.settings.wordWrap ? ICON('check') : '', label: '自动换行', action: function () { setSetting('wordWrap', !state.settings.wordWrap); } },
-      { icon: ICON('eye'), label: '切换预览', kbd: 'Alt+P', disabled: !(tab && isRichKind(tab.kind)), action: function () { toggleMdSplit(); } },
-      { icon: ICON('globe'), label: '在 Web 中搜索', disabled: !sel.trim(), action: function () { searchInWeb(sel.trim()); } },
-      { icon: (tab && tab.rtl) ? ICON('check') : '', label: '从右到左阅读顺序', action: function () { if (tab) { tab.rtl = !tab.rtl; applyEditorStyle(tab); } } }
+      { icon: state.settings.wordWrap ? ICON('check') : '', label: tr('自动换行'), action: function () { setSetting('wordWrap', !state.settings.wordWrap); } },
+      { icon: ICON('eye'), label: tr('切换预览'), kbd: 'Alt+P', disabled: !(tab && isRichKind(tab.kind)), action: function () { toggleMdSplit(); } },
+      { icon: ICON('globe'), label: tr('在 Web 中搜索'), disabled: !sel.trim(), action: function () { searchInWeb(sel.trim()); } },
+      { icon: (tab && tab.rtl) ? ICON('check') : '', label: tr('从右到左阅读顺序'), action: function () { if (tab) { tab.rtl = !tab.rtl; applyEditorStyle(tab); } } }
     ];
     showMenu(ctxMenuEl, items, x, y);
   }
@@ -1747,7 +1788,7 @@
     var sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
     if (!sel) return;
     host({ cmd: 'clipboardSet', text: sel });
-    showToast('已复制');
+    showToast(tr('已复制'));
   }
   function doCut(ta) {
     var sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
@@ -1789,18 +1830,18 @@
   function showEncodingMenu(x, y) {
     var tab = activeTab();
     if (!tab) return;
-    var items = [{ head: '重新打开并解码为' }, { label: '自动猜测编码', action: function () { reopenWithEncoding(tab, 'auto'); } }];
+    var items = [{ head: tr('重新打开并解码为') }, { label: tr('自动猜测编码'), action: function () { reopenWithEncoding(tab, 'auto'); } }];
     ENCODINGS.forEach(function (e) { items.push({ label: e.label, action: function () { reopenWithEncoding(tab, e.id); } }); });
-    items.push({ sep: true }, { head: '以此编码保存' });
+    items.push({ sep: true }, { head: tr('以此编码保存') });
     ENCODINGS.forEach(function (e) {
       items.push({ label: e.label, action: function () { tab.encoding = e.id; recomputeDirty(tab); saveTab(tab); refreshActiveChrome(); } });
     });
     showMenu(ctxMenuEl, items, x, y);
   }
   function reopenWithEncoding(tab, encId) {
-    if (!tab.path) { showToast('未保存的标签无法重新解码'); return; }
+    if (!tab.path) { showToast(tr('未保存的标签无法重新解码')); return; }
     readFileForTab(tab, encId);
-    showToast('已用新编码重新打开');
+    showToast(tr('已用新编码重新打开'));
   }
   function showEolMenu(x, y) {
     var tab = activeTab();
@@ -1817,9 +1858,9 @@
     var tab = activeTab();
     if (!tab) return;
     showMenu(ctxMenuEl, [
-      { label: '放大', kbd: 'Ctrl++', action: function () { zoomTab(tab, 0.1); } },
-      { label: '缩小', kbd: 'Ctrl+-', action: function () { zoomTab(tab, -0.1); } },
-      { label: '恢复默认缩放', kbd: 'Ctrl+0', action: function () { setZoom(tab, 1); } }
+      { label: tr('放大'), kbd: 'Ctrl++', action: function () { zoomTab(tab, 0.1); } },
+      { label: tr('缩小'), kbd: 'Ctrl+-', action: function () { zoomTab(tab, -0.1); } },
+      { label: tr('恢复默认缩放'), kbd: 'Ctrl+0', action: function () { setZoom(tab, 1); } }
     ], x, y);
   }
   function zoomTab(tab, delta) { setZoom(tab, Math.round((tab.zoom + delta) * 10) / 10); }
@@ -1835,26 +1876,26 @@
     var tab = activeTab();
     if (!tab) return;
     showMenu(ctxMenuEl, [
-      { label: '撤销所有更改', action: function () { revertTab(tab); } },
-      { label: '预览文本更改', kbd: 'Alt+D', action: function () { openDiffViewer(tab); } }
+      { label: tr('撤销所有更改'), action: function () { revertTab(tab); } },
+      { label: tr('预览文本更改'), kbd: 'Alt+D', action: function () { openDiffViewer(tab); } }
     ], x, y);
   }
   function revertTab(tab) {
     showDialog({
-      title: '确定要撤销所有更改吗？',
-      body: '对 "' + tab.name + '" 所做的所有更改（包括文本、行尾和编码）都将被还原！',
+      title: tr('确定要撤销所有更改吗？'),
+      body: trf('对 "{0}" 所做的所有更改（包括文本、行尾和编码）都将被还原！', tab.name),
       buttons: [
-        { label: '是', primary: true, onClick: function () {
+        { label: tr('是'), primary: true, onClick: function () {
             tab.text = tab.savedText;
             tab.encoding = tab.savedEncoding;
             tab.lineEnding = tab.savedLineEnding;
             tab.dirty = false;
             if (tab.id === state.activeId) applyTabToUi();
             renderTabs();
-            showToast('已还原所有更改');
+            showToast(tr('已还原所有更改'));
             scheduleSessionSave();
           } },
-        { label: '取消', onClick: function () {} }
+        { label: tr('取消'), onClick: function () {} }
       ]
     });
   }
@@ -1862,8 +1903,8 @@
     var tab = activeTab();
     if (!tab) return;
     showMenu(ctxMenuEl, [
-      { label: '从磁盘重新加载', action: function () { readFileForTab(tab); } },
-      { label: '忽略', action: function () { tab.external = null; updateStatusBar(); } }
+      { label: tr('从磁盘重新加载'), action: function () { readFileForTab(tab); } },
+      { label: tr('忽略'), action: function () { tab.external = null; updateStatusBar(); } }
     ], x, y);
   }
   stEncoding.addEventListener('click', function (ev) { showEncodingMenu(ev.clientX, ev.clientY); });
@@ -1907,23 +1948,23 @@
     if (!tab) return;
     var a = tab.savedText.split('\n');
     var b = tab.text.split('\n');
-    if (a.length > 2500 || b.length > 2500) { showToast('文件过大，暂不支持差异预览'); return; }
+    if (a.length > 2500 || b.length > 2500) { showToast(tr('文件过大，暂不支持差异预览')); return; }
     var ops = diffLines(a, b);
     var modal = document.createElement('div');
     modal.className = 'modal diff-modal';
     var title = document.createElement('div');
     title.className = 'diff-title';
     var tspan = document.createElement('span');
-    tspan.textContent = '预览文本更改：' + tab.name;
+    tspan.textContent = trf('预览文本更改：{0}', tab.name);
     title.appendChild(tspan);
     var sp = document.createElement('span'); sp.className = 'spacer'; title.appendChild(sp);
-    var closeBtn = document.createElement('button'); closeBtn.className = 'btn'; closeBtn.textContent = '关闭 (Esc)';
+    var closeBtn = document.createElement('button'); closeBtn.className = 'btn'; closeBtn.textContent = tr('关闭 (Esc)');
     closeBtn.addEventListener('click', closeModal);
     title.appendChild(closeBtn);
     modal.appendChild(title);
     var cols = document.createElement('div');
     cols.className = 'diff-cols';
-    cols.innerHTML = '<div class="diff-head">更改前</div><div class="diff-head">更改后</div>';
+    cols.innerHTML = '<div class="diff-head">' + escapeHtml(tr('更改前')) + '</div><div class="diff-head">' + escapeHtml(tr('更改后')) + '</div>';
     modal.appendChild(cols);
     var body = document.createElement('div');
     body.className = 'diff-body';
@@ -1962,7 +2003,7 @@
     var t = document.createElement('div'); t.className = 'dialog-title'; t.textContent = opts.title || ''; modal.appendChild(t);
     var b = document.createElement('div'); b.className = 'dialog-body'; b.textContent = opts.body || ''; modal.appendChild(b);
     var actions = document.createElement('div'); actions.className = 'dialog-actions';
-    (opts.buttons || [{ label: '确定', primary: true }]).forEach(function (btn) {
+    (opts.buttons || [{ label: tr('确定'), primary: true }]).forEach(function (btn) {
       var el = document.createElement('button');
       el.className = 'btn' + (btn.primary ? ' primary' : '');
       el.textContent = btn.label;
@@ -1972,32 +2013,32 @@
     modal.appendChild(actions);
     openModal(modal, false);
   }
-  function showErrorDialog(title, body) { showDialog({ title: title, body: body, buttons: [{ label: '确定', primary: true }] }); }
+  function showErrorDialog(title, body) { showDialog({ title: title, body: body, buttons: [{ label: tr('确定'), primary: true }] }); }
 
   function showRenameDialog(tab) {
     var modal = document.createElement('div');
     modal.className = 'modal dialog';
-    var t = document.createElement('div'); t.className = 'dialog-title'; t.textContent = '重命名'; modal.appendChild(t);
+    var t = document.createElement('div'); t.className = 'dialog-title'; t.textContent = tr('重命名'); modal.appendChild(t);
     var b = document.createElement('div'); b.className = 'dialog-body';
     var input = document.createElement('input');
     input.className = 'fb-input'; input.style.width = '100%'; input.value = tab.name;
     b.appendChild(input); modal.appendChild(b);
     var actions = document.createElement('div'); actions.className = 'dialog-actions';
-    var cancel = document.createElement('button'); cancel.className = 'btn'; cancel.textContent = '取消';
+    var cancel = document.createElement('button'); cancel.className = 'btn'; cancel.textContent = tr('取消');
     cancel.addEventListener('click', closeModal);
-    var ok = document.createElement('button'); ok.className = 'btn primary'; ok.textContent = '保存';
+    var ok = document.createElement('button'); ok.className = 'btn primary'; ok.textContent = tr('保存');
     ok.addEventListener('click', function () {
       var newName = input.value.trim();
       if (!newName || newName === tab.name) { closeModal(); return; }
-      if (/[<>:"/\\|?*]/.test(newName)) { showToast('文件名不能包含无效字符', 'err'); return; }
+      if (/[<>:"/\\|?*]/.test(newName)) { showToast(tr('文件名不能包含无效字符'), 'err'); return; }
       closeModal();
       request('rename', { path: tab.path, newName: newName }, function (res) {
         if (res.type === 'renamed') {
           tab.path = res.path; tab.name = basename(res.path); tab.mtime = res.mtime;
           refreshActiveChrome();
-          showToast('已重命名');
+          showToast(tr('已重命名'));
           scheduleSessionSave();
-        } else showErrorDialog('重命名错误', '无法重命名文件：' + (res.error || ''));
+        } else showErrorDialog(tr('重命名错误'), trf('无法重命名文件：{0}', res.error === 'invalid_name' ? tr('无效的文件名') : (res.error || '')));
       });
     });
     actions.appendChild(cancel); actions.appendChild(ok); modal.appendChild(actions);
@@ -2014,59 +2055,61 @@
     if (section === 'appearance') {
       var uiFontOpts = UI_FONTS.map(function (f) { return [f, f]; });
       return [
-        { group: '主题' },
-        { key: 'theme', label: '主题模式', type: 'radio', options: [['dark', '深色'], ['light', '浅色'], ['system', '跟随系统']] },
-        { group: '颜色' },
-        { key: 'accent', label: '强调色', type: 'color' },
-        { group: '界面字体' },
-        { key: 'uiFontFamily', label: '界面字体', type: 'select', options: uiFontOpts, desc: '菜单、标签、查找栏、状态栏等界面文字' },
-        { key: 'uiFontSize', label: '界面字号', type: 'number', min: 10, max: 24, desc: '默认 14' },
-        { group: '窗口' },
-        { key: 'windowStart', label: '启动位置', type: 'radio', options: [['remember', '记忆关闭位置'], ['center', '桌面居中']], desc: '下次启动时窗口的位置' },
-        { key: 'alwaysOnTop', label: '总在顶层', type: 'switch', desc: '始终显示在其他窗口之上' },
-        { key: 'opacity', label: '窗口透明度', type: 'range', min: 30, max: 100, step: 1, unit: '%', desc: '拖动即时生效' },
-        { key: 'showStatusBar', label: '显示状态栏', type: 'switch', desc: '底部显示行列号、编码、行尾等' }
+        { group: tr('主题') },
+        { key: 'theme', label: tr('主题模式'), type: 'radio', options: [['dark', tr('深色')], ['light', tr('浅色')], ['system', tr('跟随系统')]] },
+        { group: tr('颜色') },
+        { key: 'accent', label: tr('强调色'), type: 'color' },
+        { group: tr('界面字体') },
+        { key: 'uiFontFamily', label: tr('界面字体'), type: 'select', options: uiFontOpts, desc: tr('菜单、标签、查找栏、状态栏等界面文字') },
+        { key: 'uiFontSize', label: tr('界面字号'), type: 'number', min: 10, max: 24, desc: tr('默认 14') },
+        { group: tr('窗口') },
+        { key: 'windowStart', label: tr('启动位置'), type: 'radio', options: [['remember', tr('记忆关闭位置')], ['center', tr('桌面居中')]], desc: tr('下次启动时窗口的位置') },
+        { key: 'alwaysOnTop', label: tr('总在顶层'), type: 'switch', desc: tr('始终显示在其他窗口之上') },
+        { key: 'opacity', label: tr('窗口透明度'), type: 'range', min: 30, max: 100, step: 1, unit: '%', desc: tr('拖动即时生效') },
+        { key: 'showStatusBar', label: tr('显示状态栏'), type: 'switch', desc: tr('底部显示行列号、编码、行尾等') }
       ];
     }
     if (section === 'editor') {
       var fontOpts = FONTS.map(function (f) { return [f, f]; });
       return [
-        { group: '显示' },
-        { key: 'wordWrap', label: '自动换行', type: 'switch', desc: '长行自动换行' },
-        { key: 'spellCheck', label: '拼写检查', type: 'switch', desc: '高亮拼写错误' },
-        { key: 'lineHighlighter', label: '行高亮', type: 'switch', desc: '高亮当前行' },
-        { key: 'lineNumbers', label: '行号', type: 'switch', desc: '左侧显示行号' },
-        { key: 'mdAutoContinueLists', label: 'Markdown 列表自动续行', type: 'switch', desc: '回车自动延续列表标记' },
-        { key: 'mdToolbar', label: '显示 Markdown 工具栏', type: 'switch', desc: '分屏编辑时显示格式工具栏' },
-        { group: '字体' },
-        { key: 'fontFamily', label: '字体', type: 'select', options: fontOpts },
-        { key: 'fontSize', label: '字号', type: 'number', min: 8, max: 48 },
-        { key: 'fontStyle', label: '字形', type: 'select', options: [['normal', '正常'], ['italic', '斜体'], ['oblique', '倾斜']] },
-        { key: 'fontWeight', label: '字重', type: 'select', options: [['normal', '正常'], ['300', '细'], ['500', '中'], ['600', '半粗'], ['bold', '粗体'], ['900', '黑体']] },
-        { group: '缩进与编辑' },
-        { key: 'tabBehavior', label: 'Tab 键行为', type: 'radio', options: [['default', '默认（制表符）'], ['2', '2 空格'], ['4', '4 空格'], ['8', '8 空格']] },
-        { key: 'smartCopy', label: '智能复制', type: 'switch', desc: '未选中时 Ctrl+C 复制当前行' }
+        { group: tr('显示') },
+        { key: 'wordWrap', label: tr('自动换行'), type: 'switch', desc: tr('长行自动换行') },
+        { key: 'spellCheck', label: tr('拼写检查'), type: 'switch', desc: tr('高亮拼写错误') },
+        { key: 'lineHighlighter', label: tr('行高亮'), type: 'switch', desc: tr('高亮当前行') },
+        { key: 'lineNumbers', label: tr('显示行号'), type: 'switch', desc: tr('左侧显示行号') },
+        { key: 'mdAutoContinueLists', label: tr('Markdown 列表自动续行'), type: 'switch', desc: tr('回车自动延续列表标记') },
+        { key: 'mdToolbar', label: tr('显示 Markdown 工具栏'), type: 'switch', desc: tr('分屏编辑时显示格式工具栏') },
+        { group: tr('字体') },
+        { key: 'fontFamily', label: tr('字体'), type: 'select', options: fontOpts },
+        { key: 'fontSize', label: tr('字号'), type: 'number', min: 8, max: 48 },
+        { key: 'fontStyle', label: tr('字形'), type: 'select', options: [['normal', tr('正常')], ['italic', tr('斜体')], ['oblique', tr('倾斜')]] },
+        { key: 'fontWeight', label: tr('字重'), type: 'select', options: [['normal', tr('正常')], ['300', tr('细')], ['500', tr('中')], ['600', tr('半粗')], ['bold', tr('粗体')], ['900', tr('黑体')]] },
+        { group: tr('缩进与编辑') },
+        { key: 'tabBehavior', label: tr('Tab 键行为'), type: 'radio', options: [['default', tr('默认（制表符）')], ['2', tr('2 空格')], ['4', tr('4 空格')], ['8', tr('8 空格')]] },
+        { key: 'smartCopy', label: tr('智能复制'), type: 'switch', desc: tr('未选中时 Ctrl+C 复制当前行') }
       ];
     }
     if (section === 'files') {
       return [
-        { group: '行尾' },
-        { key: 'lineEnding', label: '默认行尾', type: 'radio', options: [['crlf', 'Windows (CRLF)'], ['cr', 'Macintosh (CR)'], ['lf', 'Unix (LF)']], desc: '新建文件的默认行尾' },
-        { group: '编码' },
-        { key: 'encoding', label: '默认保存编码', type: 'radio', options: [['utf-8', 'UTF-8'], ['utf-8-bom', 'UTF-8 BOM'], ['utf-16le', 'UTF-16 LE BOM'], ['utf-16be', 'UTF-16 BE BOM']], desc: '保存时写入的编码' },
-        { key: 'decoding', label: '默认解码方式', type: 'radio', options: [['auto', '自动猜测'], ['utf-8', 'UTF-8'], ['gbk', 'ANSI (GBK)']], desc: '打开时识别编码的方式' },
-        { group: 'HTML 预览' },
-        { key: 'htmlPreviewScripts', label: '执行脚本', type: 'switch', desc: '预览时运行页面内的脚本' }
+        { group: tr('行尾') },
+        { key: 'lineEnding', label: tr('默认行尾'), type: 'radio', options: [['crlf', 'Windows (CRLF)'], ['cr', 'Macintosh (CR)'], ['lf', 'Unix (LF)']], desc: tr('新建文件的默认行尾') },
+        { group: tr('编码') },
+        { key: 'encoding', label: tr('默认保存编码'), type: 'radio', options: [['utf-8', 'UTF-8'], ['utf-8-bom', 'UTF-8 BOM'], ['utf-16le', 'UTF-16 LE BOM'], ['utf-16be', 'UTF-16 BE BOM']], desc: tr('保存时写入的编码') },
+        { key: 'decoding', label: tr('默认解码方式'), type: 'radio', options: [['auto', tr('自动猜测')], ['utf-8', 'UTF-8'], ['gbk', 'ANSI (GBK)']], desc: tr('打开时识别编码的方式') },
+        { group: tr('HTML 预览') },
+        { key: 'htmlPreviewScripts', label: tr('执行脚本'), type: 'switch', desc: tr('预览时运行页面内的脚本') }
       ];
     }
     if (section === 'general') {
       return [
-        { group: '启动与会话' },
-        { key: 'rememberFiles', label: '记忆打开的文件', type: 'switch', desc: '启动时恢复上次的文件标签' },
-        { key: 'exitWhenLastTabClosed', label: '关闭最后一个标签时退出', type: 'switch', desc: '不勾选则保留一个空白标签' },
-        { group: '网页搜索' },
-        { key: 'searchEngine', label: '搜索引擎', type: 'radio', options: [['bing', 'Bing'], ['google', 'Google'], ['duckduckgo', 'DuckDuckGo'], ['custom', '自定义']], desc: '右键「在 Web 中搜索」使用的网站' },
-        { key: 'customSearchUrl', label: '自定义搜索 URL', type: 'text', placeholder: 'https://www.example.com/search?q={0}', desc: '用 {0} 代表搜索词' }
+        { group: tr('界面语言') },
+        { key: 'lang', label: tr('语言'), type: 'radio', options: [['zh', '简体中文'], ['en', 'English'], ['ja', '日本語']], desc: tr('界面显示语言') },
+        { group: tr('启动与会话') },
+        { key: 'rememberFiles', label: tr('记忆打开的文件'), type: 'switch', desc: tr('启动时恢复上次的文件标签') },
+        { key: 'exitWhenLastTabClosed', label: tr('关闭最后一个标签时退出'), type: 'switch', desc: tr('不勾选则保留一个空白标签') },
+        { group: tr('网页搜索') },
+        { key: 'searchEngine', label: tr('搜索引擎'), type: 'radio', options: [['bing', 'Bing'], ['google', 'Google'], ['duckduckgo', 'DuckDuckGo'], ['custom', tr('自定义')]], desc: tr('右键「在 Web 中搜索」使用的网站') },
+        { key: 'customSearchUrl', label: tr('自定义搜索 URL'), type: 'text', placeholder: 'https://www.example.com/search?q={0}', desc: tr('用 {0} 代表搜索词') }
       ];
     }
     return [];
@@ -2079,6 +2122,7 @@
       try { delete storeData['rnotepad.session.v1']; } catch (e) {}
       host({ cmd: 'storeRemove', key: 'rnotepad.session.v1' });
     }
+    if (key === 'lang') { applyLanguage(); return; }
     applySettings();
   }
 
@@ -2175,12 +2219,12 @@
   }
 
   var SETTINGS_TABS = [
-    { id: 'appearance', label: '外观' },
-    { id: 'editor', label: '编辑器' },
-    { id: 'files', label: '文件' },
-    { id: 'general', label: '常规' },
-    { id: 'assoc', label: '文件关联' },
-    { id: 'about', label: '关于' }
+    { id: 'appearance', label: tr('外观') },
+    { id: 'editor', label: tr('编辑器') },
+    { id: 'files', label: tr('文件') },
+    { id: 'general', label: tr('常规') },
+    { id: 'assoc', label: tr('文件关联') },
+    { id: 'about', label: tr('关于') }
   ];
 
   var ASSOC_EXTS = ['.txt', '.md', '.markdown', '.log', '.ini', '.cfg', '.conf', '.json', '.xml', '.yaml', '.yml', '.toml', '.csv', '.html', '.htm', '.css', '.js', '.ts', '.py', '.rs', '.c', '.h', '.cpp', '.java', '.sql', '.bat', '.cmd', '.ps1'];
@@ -2188,12 +2232,12 @@
   function renderAssocBody(body) {
     var note = document.createElement('p');
     note.className = 'assoc-note';
-    note.textContent = '勾选后点击「应用关联」，以管理员权限写入系统关联（需 UAC 确认）。';
+    note.textContent = tr('勾选后点击「应用关联」，以管理员权限写入系统关联（需 UAC 确认）。');
     body.appendChild(note);
     var actions = document.createElement('div'); actions.className = 'assoc-actions';
-    var btnAll = document.createElement('button'); btnAll.className = 'btn'; btnAll.textContent = '全选';
-    var btnNone = document.createElement('button'); btnNone.className = 'btn'; btnNone.textContent = '全不选';
-    var btnApply = document.createElement('button'); btnApply.className = 'btn primary'; btnApply.textContent = '应用关联';
+    var btnAll = document.createElement('button'); btnAll.className = 'btn'; btnAll.textContent = tr('全选');
+    var btnNone = document.createElement('button'); btnNone.className = 'btn'; btnNone.textContent = tr('全不选');
+    var btnApply = document.createElement('button'); btnApply.className = 'btn primary'; btnApply.textContent = tr('应用关联');
     var status = document.createElement('span'); status.className = 'assoc-note'; status.style.margin = '0 0 0 6px';
     actions.appendChild(btnAll); actions.appendChild(btnNone); actions.appendChild(btnApply); actions.appendChild(status);
     body.appendChild(actions);
@@ -2218,13 +2262,13 @@
     btnNone.addEventListener('click', function () { ASSOC_EXTS.forEach(function (e) { boxes[e].checked = false; }); });
     btnApply.addEventListener('click', function () {
       var on = ASSOC_EXTS.filter(function (e) { return boxes[e].checked; });
-      status.textContent = '正在请求管理员权限…';
-      request('assocApply', { all: ASSOC_EXTS, on: on }, function (res) {
+      status.textContent = tr('正在请求管理员权限…');
+      request('assocApply', { all: ASSOC_EXTS, on: on, lang: state.settings.lang }, function (res) {
         if (res && res.ok) {
-          status.textContent = '已提交，请在 UAC 提示中确认…';
+          status.textContent = tr('已提交，请在 UAC 提示中确认…');
           setTimeout(function () { status.textContent = ''; refresh(); }, 2500);
         } else {
-          status.textContent = '未获得管理员权限，关联未修改';
+          status.textContent = tr('未获得管理员权限，关联未修改');
         }
       });
     });
@@ -2235,7 +2279,7 @@
     var modal = document.createElement('div');
     modal.className = 'modal settings';
     var nav = document.createElement('div'); nav.className = 'settings-nav';
-    nav.innerHTML = '<div class="settings-nav-title">设置</div>';
+    nav.innerHTML = '<div class="settings-nav-title">' + escapeHtml(tr('设置')) + '</div>';
     var body = document.createElement('div'); body.className = 'settings-body';
     var current = startTab || 'appearance';
     var navItems = {};
@@ -2244,7 +2288,7 @@
       body.innerHTML = '';
       if (current === 'assoc') { renderAssocBody(body); return; }
       if (current === 'about') {
-        var h = document.createElement('h2'); h.textContent = '关于 rNotepad'; body.appendChild(h);
+        var h = document.createElement('h2'); h.textContent = tr('关于 rNotepad'); body.appendChild(h);
         var about = document.createElement('div'); about.className = 'about';
         var GLYPH = '<svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
           '<path d="M8 2v4m4-4v4m4-4v4"/><rect width="16" height="18" x="4" y="4" rx="2"/><path d="M8 10h6m-6 4h8m-8 4h5"/></svg>';
@@ -2255,24 +2299,24 @@
             '<div class="about-logo">' + GLYPH + '</div>' +
             '<div class="about-head-text">' +
               '<div class="about-title">rNotepad <span class="about-ver">v' + escapeHtml(window.__version || '0.0.0') + '</span></div>' +
-              '<div class="about-sub">轻量文本与 Markdown 编辑器 · Rust + WebView2</div>' +
+              '<div class="about-sub">' + escapeHtml(tr('轻量文本与 Markdown 编辑器 · Rust + WebView2')) + '</div>' +
             '</div>' +
           '</div>' +
           '<div class="about-grid">' +
             '<div class="about-card">' +
-              '<div class="about-card-title">作者</div>' +
+              '<div class="about-card-title">' + escapeHtml(tr('作者')) + '</div>' +
               '<div class="about-card-body">PeerLessSoul</div>' +
             '</div>' +
             '<div class="about-card">' +
-              '<div class="about-card-title">项目主页</div>' +
+              '<div class="about-card-title">' + escapeHtml(tr('项目主页')) + '</div>' +
               '<div class="about-card-body"><a class="about-link" href="' + PROJECT_URL + '">' + escapeHtml(PROJECT_URL) + '</a></div>' +
             '</div>' +
           '</div>' +
-          '<div class="about-section-title">说明</div>' +
+          '<div class="about-section-title">' + escapeHtml(tr('说明')) + '</div>' +
           '<ul class="about-list">' +
-            '<li>Markdown 阅读、就地编辑、分屏编辑的交互参考 mdview</li>' +
-            '<li>多标签、查找替换、编码与行尾、会话恢复等基础功能参考 <a class="about-link" href="' + REPO + '">Notepads</a></li>' +
-            '<li>界面与文件图标来自 Lucide 图标库</li>' +
+            '<li>' + escapeHtml(tr('Markdown 阅读、就地编辑、分屏编辑的交互参考 mdview')) + '</li>' +
+            '<li>' + trf('多标签、查找替换、编码与行尾、会话恢复等基础功能参考 {0}', '<a class="about-link" href="' + REPO + '">Notepads</a>') + '</li>' +
+            '<li>' + escapeHtml(tr('界面与文件图标来自 Lucide 图标库')) + '</li>' +
           '</ul>';
         Array.prototype.forEach.call(about.querySelectorAll('.about-link'), function (a) {
           a.addEventListener('click', function (e) {
@@ -2296,7 +2340,8 @@
     SETTINGS_TABS.forEach(function (t) {
       var it = document.createElement('div');
       it.className = 'settings-nav-item' + (t.id === current ? ' active' : '');
-      it.textContent = t.label;
+      it.setAttribute('data-tab', t.id);
+      it.textContent = tr(t.label);
       it.addEventListener('click', function () {
         current = t.id;
         for (var k in navItems) navItems[k].classList.remove('active');
@@ -2316,7 +2361,7 @@
   function toggleFullscreen() {
     state.fullscreen = !state.fullscreen;
     host({ cmd: 'toggleFullscreen', on: state.fullscreen });
-    if (state.fullscreen) showToast('按 F11 退出全屏');
+    if (state.fullscreen) showToast(tr('按 F11 退出全屏'));
   }
 
   // ================= session snapshot =================
@@ -2374,11 +2419,11 @@
     var dirtyTabs = state.tabs.filter(function (t) { return t.dirty; });
     if (!dirtyTabs.length) { closeWindowNow(); return; }
     showDialog({
-      title: '是否保存更改？', body: '有未保存的更改。',
+      title: tr('是否保存更改？'), body: tr('有未保存的更改。'),
       buttons: [
-        { label: '全部保存并退出', primary: true, onClick: function () { saveAllAndExit(dirtyTabs); } },
-        { label: '放弃并退出', onClick: function () { closeWindowNow(); } },
-        { label: '取消', onClick: function () {} }
+        { label: tr('全部保存并退出'), primary: true, onClick: function () { saveAllAndExit(dirtyTabs); } },
+        { label: tr('放弃并退出'), onClick: function () { closeWindowNow(); } },
+        { label: tr('取消'), onClick: function () {} }
       ]
     });
   };
@@ -2389,7 +2434,7 @@
       var tab = tabs[i++];
       if (tab._saving) { i--; setTimeout(next, 150); return; }
       tab._afterSave = function () { next(); };
-      tab._afterSaveCancel = function () { showToast('已取消退出'); };
+      tab._afterSaveCancel = function () { showToast(tr('已取消退出')); };
       saveTab(tab);
     }
     next();
@@ -2436,7 +2481,7 @@
       if (state.tabs[idx]) activateTab(state.tabs[idx].id);
       return;
     }
-    if (ctrl && (key === 'o' || key === 'O')) { ev.preventDefault(); host({ cmd: 'open' }); return; }
+    if (ctrl && (key === 'o' || key === 'O')) { ev.preventDefault(); host({ cmd: 'open', lang: state.settings.lang }); return; }
     if (ctrl && ev.shiftKey && (key === 's' || key === 'S')) { ev.preventDefault(); var ts = activeTab(); if (ts) saveTab(ts, { saveAs: true }); return; }
     if (ctrl && (key === 's' || key === 'S')) { ev.preventDefault(); var t2 = activeTab(); if (t2) saveTab(t2); return; }
     if (ctrl && (key === 'f' || key === 'F')) { ev.preventDefault(); openFindBar(false); return; }
@@ -2529,6 +2574,7 @@
   // ================= init =================
   function init() {
     loadSettings();
+    applyI18n();
     applyUiFont();
     applyTheme();
     applyOpacity(state.settings.opacity);
