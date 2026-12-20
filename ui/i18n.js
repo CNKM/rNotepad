@@ -1,5 +1,5 @@
 /* rNotepad UI translations.
-   Key = Simplified Chinese source string used in app.js / index.html,
+   Key = Simplified Chinese source string used in ui/app/*.js / index.html,
    value = localized text. Missing keys fall back to the source string. */
 window.__i18n = {
   en: {

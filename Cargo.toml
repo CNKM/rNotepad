@@ -1,6 +1,6 @@
 [package]
 name = "rnotepad"
-version = "0.2.39"
+version = "0.2.40"
 edition = "2024"
 
 [[bin]]
@@ -23,6 +23,7 @@ windows-core = "0.62"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
+panic = "abort"

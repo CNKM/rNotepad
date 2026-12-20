@@ -126,7 +126,7 @@ ui/style.css     Styles (theme variables, acrylic, layout)
 ui/markdown.js   Self-contained GFM Markdown renderer
 ui/highlight.js  Syntax highlighter (self-contained tokenizer, no dependencies)
 ui/i18n.js       UI translation dictionary (English / Japanese)
-ui/app.js        Front-end logic: tabs, editor, preview, find & replace, settings, menus, shortcuts
+ui/app/*.js      Front-end modules (base, tabs, hex, big text, highlighting, Markdown, find, menus, settings, update/session, events; concatenated at build time)
 assets/          Icon resources (main icon rnotepad.ico, 25 file-type icons ext_*.ico, 48×48 RGBA window icons)
 dist/            Release output directory (not tracked)
 CHANGELOG.md     Change log

@@ -133,7 +133,7 @@ ui/style.css     样式（主题变量、毛玻璃、布局）
 ui/markdown.js   自包含 GFM Markdown 渲染器
 ui/highlight.js  语法高亮（自包含词法分析器，无依赖）
 ui/i18n.js       界面翻译词典（English / 日本語）
-ui/app.js        前端逻辑：标签、编辑器、预览、查找替换、设置、菜单、快捷键
+ui/app/          前端逻辑模块（基础/标签/十六进制/大文本/高亮/Markdown/查找/菜单/设置/更新会话/事件，构建时拼接）
 assets/          图标资源（主图标 rnotepad.ico、25 个文件类型图标 ext_*.ico、48×48 RGBA 窗口图标）
 dist/            发布产物目录（不纳入版本管理）
 CHANGELOG.md     更新记录

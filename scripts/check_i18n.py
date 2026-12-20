@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check UI translation coverage for ui/app.js + ui/index.html against ui/i18n.js."""
+"""Check UI translation coverage for ui/app/*.js + ui/index.html against ui/i18n.js."""
 import json
 import os
 import re
@@ -10,13 +10,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 UI = ROOT / "ui"
-APP = UI / "app.js"
+APP_DIR = UI / "app"
 HTML = UI / "index.html"
 I18N = UI / "i18n.js"
 
 
 def main():
-    app = APP.read_text(encoding="utf-8")
+    app = "\n".join(p.read_text(encoding="utf-8") for p in sorted(APP_DIR.glob("*.js")))
     html = HTML.read_text(encoding="utf-8")
     node = os.environ.get("NODE") or shutil.which("node")
     if not node:

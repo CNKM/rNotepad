@@ -23,7 +23,12 @@ function Invoke-Step([string]$name, [scriptblock]$body) {
   if ($LASTEXITCODE -ne 0) { throw "$name failed (exit $LASTEXITCODE)" }
 }
 
-Invoke-Step 'node --check app.js' { node --check ui\app.js }
+Invoke-Step 'node --check app parts' {
+  foreach ($f in Get-ChildItem ui\app\*.js | Sort-Object Name) {
+    node --check $f.FullName
+    if ($LASTEXITCODE -ne 0) { throw "node --check failed: $($f.Name)" }
+  }
+}
 Invoke-Step 'node --check markdown.js' { node --check ui\markdown.js }
 Invoke-Step 'node --check i18n.js' { node --check ui\i18n.js }
 Invoke-Step 'i18n coverage' { & $python scripts\check_i18n.py }

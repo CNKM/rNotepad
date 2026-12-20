@@ -126,7 +126,7 @@ ui/style.css     スタイル（テーマ変数、すりガラス、レイアウ
 ui/markdown.js   自己完結型の GFM Markdown レンダラー
 ui/highlight.js  シンタックスハイライト（自己完結型トークナイザー、依存なし）
 ui/i18n.js       UI 翻訳辞書（English / 日本語）
-ui/app.js        フロントエンド：タブ、エディター、プレビュー、検索と置換、設定、メニュー、ショートカット
+ui/app/*.js      フロントエンドモジュール（基礎・タブ・HEX・大テキスト・強調表示・Markdown・検索・メニュー・設定・更新/セッション・イベントをビルド時に結合）
 assets/          アイコンリソース（メインアイコン rnotepad.ico、25 個のファイル種類アイコン ext_*.ico、48×48 RGBA ウィンドウアイコン）
 dist/            リリース出力フォルダー（バージョン管理対象外）
 CHANGELOG.md     変更履歴
