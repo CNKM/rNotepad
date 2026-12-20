@@ -450,52 +450,52 @@ async function step(name, fn) {
     return { draftId: draftTab.draftId, beforeCount, after };
   });
 
-  await step('window_fullscreen_maximize_restore', async () => {
+  await step('window_fullscreen_menu_uses_maximize_restore', async () => {
     const initial = await winSnap(c);
     assert(!initial.full && !initial.max && initial.title === '最大化' && initial.handles !== 'none', 'initial window state: ' + JSON.stringify(initial));
-    // Normal -> fullscreen.
-    await pressF11(c);
-    await waitFor(c, `document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized') && Math.abs(window.innerWidth - screen.width) <= 2 && Math.abs(window.innerHeight - screen.height) <= 2`, 4000, 'entered fullscreen');
-    const full = await winSnap(c);
-    assert(full.handles === 'none' && full.title === '最大化', 'fullscreen state: ' + JSON.stringify(full));
-    // Fullscreen -> maximize button: leave fullscreen first, then maximize.
-    await clickWinMax(c);
-    await waitFor(c, `!document.body.classList.contains('fullscreen') && document.body.classList.contains('maximized') && Math.abs(window.innerWidth - screen.availWidth) <= 2 && Math.abs(window.innerHeight - screen.availHeight) <= 2`, 5000, 'fullscreen -> maximized');
-    const fullToMax = await winSnap(c);
-    assert(fullToMax.handles === 'none' && fullToMax.title === '向下还原', 'fullscreen -> max state: ' + JSON.stringify(fullToMax));
-    // Restore must return to the exact normal rect, not stay in fullscreen mode.
-    await clickWinMax(c);
-    await waitFor(c, `!document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 5000, 'restored after fullscreen -> max');
+    const clickFullscreenMenu = async () => {
+      await ev(c, `document.getElementById('btnMenu').click(); return true;`);
+      await waitFor(c, `!document.getElementById('mainMenu').classList.contains('hidden')`, 2000, 'main menu open');
+      const text = await ev(c, `const it=[...document.querySelectorAll('#mainMenu .ctx-item')].find(x=>/全屏/.test(x.textContent)); if(!it) return null; const text=it.textContent; it.click(); return text;`);
+      assert(text, 'fullscreen menu item present');
+      await sleep(150);
+      return text;
+    };
+    // User flow: 全屏 menu entry now maximizes the window directly (no borderless fullscreen).
+    const menuEnterText = await clickFullscreenMenu();
+    assert(/全屏/.test(menuEnterText) && !/退出全屏/.test(menuEnterText), 'normal menu shows enter label: ' + menuEnterText);
+    await waitFor(c, `document.body.classList.contains('maximized') && !document.body.classList.contains('fullscreen') && Math.abs(window.innerWidth - screen.availWidth) <= 2 && Math.abs(window.innerHeight - screen.availHeight) <= 2`, 5000, 'fullscreen menu maximizes');
+    const menuMax = await winSnap(c);
+    assert(menuMax.handles === 'none' && menuMax.title === '向下还原', 'menu maximize state: ' + JSON.stringify(menuMax));
+    const menuExitText = await clickFullscreenMenu();
+    assert(/退出全屏/.test(menuExitText), 'maximized menu shows exit label: ' + menuExitText);
+    await waitFor(c, `!document.body.classList.contains('maximized') && !document.body.classList.contains('fullscreen') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 5000, 'fullscreen menu restores');
     const restored1 = await winSnap(c);
-    assert(restored1.title === '最大化' && nearBox(restored1, initial), 'restore after fullscreen+max: ' + JSON.stringify(restored1) + ' initial ' + JSON.stringify(initial));
-    // Maximized -> fullscreen -> restore button: leave fullscreen and restore normal.
+    assert(restored1.title === '最大化' && nearBox(restored1, initial), 'menu restore rect: ' + JSON.stringify(restored1) + ' initial ' + JSON.stringify(initial));
+    // Maximize via titlebar button, then F11 restores normal.
     await clickWinMax(c);
-    await waitFor(c, `document.body.classList.contains('maximized') && !document.body.classList.contains('fullscreen')`, 4000, 'maximized baseline');
+    await waitFor(c, `document.body.classList.contains('maximized') && !document.body.classList.contains('fullscreen')`, 4000, 'maximized via button');
     await pressF11(c);
-    await waitFor(c, `document.body.classList.contains('fullscreen') && document.body.classList.contains('maximized')`, 4000, 'fullscreen over maximized');
-    await clickWinMax(c);
-    await waitFor(c, `!document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 5000, 'restore from fullscreen over maximized');
+    await waitFor(c, `!document.body.classList.contains('maximized') && !document.body.classList.contains('fullscreen') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 5000, 'F11 restores from maximize');
     const restored2 = await winSnap(c);
-    assert(restored2.title === '最大化' && nearBox(restored2, initial), 'restore from fullscreen over max: ' + JSON.stringify(restored2));
-    // Maximized -> fullscreen -> F11 exit stays maximized; restore then returns normal.
-    await clickWinMax(c);
-    await waitFor(c, `document.body.classList.contains('maximized')`, 4000, 'maximized again');
+    assert(nearBox(restored2, initial), 'F11 restore rect: ' + JSON.stringify(restored2));
+    // F11 from normal maximizes (never enters fullscreen), second F11 restores exact normal rect.
     await pressF11(c);
-    await waitFor(c, `document.body.classList.contains('fullscreen') && document.body.classList.contains('maximized')`, 4000, 'fullscreen over max again');
+    await waitFor(c, `document.body.classList.contains('maximized') && !document.body.classList.contains('fullscreen') && Math.abs(window.innerWidth - screen.availWidth) <= 2 && Math.abs(window.innerHeight - screen.availHeight) <= 2`, 5000, 'F11 maximizes');
+    const f11Max = await winSnap(c);
+    assert(f11Max.handles === 'none' && f11Max.title === '向下还原', 'F11 maximize state: ' + JSON.stringify(f11Max));
     await pressF11(c);
-    await waitFor(c, `!document.body.classList.contains('fullscreen') && document.body.classList.contains('maximized') && Math.abs(window.innerHeight - screen.availHeight) <= 2`, 4000, 'F11 exit back to maximized');
-    await clickWinMax(c);
-    await waitFor(c, `!document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized')`, 4000, 'restore after F11 exit');
+    await waitFor(c, `!document.body.classList.contains('maximized') && !document.body.classList.contains('fullscreen') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 5000, 'second F11 restores');
     const restored3 = await winSnap(c);
-    assert(nearBox(restored3, initial), 'restore after F11 exit: ' + JSON.stringify(restored3));
-    // Normal -> fullscreen -> F11 exit returns the normal rect.
-    await pressF11(c);
-    await waitFor(c, `document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized')`, 4000, 'fullscreen normal again');
-    await pressF11(c);
-    await waitFor(c, `!document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 4000, 'F11 exit normal');
+    assert(nearBox(restored3, initial), 'second F11 restore rect: ' + JSON.stringify(restored3));
+    // Baseline maximize/restore via the right-side button.
+    await clickWinMax(c);
+    await waitFor(c, `document.body.classList.contains('maximized')`, 4000, 'button maximize baseline');
+    await clickWinMax(c);
+    await waitFor(c, `!document.body.classList.contains('maximized') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 5000, 'button restore baseline');
     const restored4 = await winSnap(c);
-    assert(nearBox(restored4, initial), 'F11 exit normal rect: ' + JSON.stringify(restored4));
-    return { initial, full, fullToMax, restored1, restored2, restored3, restored4 };
+    assert(nearBox(restored4, initial), 'button restore rect: ' + JSON.stringify(restored4));
+    return { initial, menuEnterText, menuMax, menuExitText, restored1, restored2, f11Max, restored3, restored4 };
   });
 
   out.ok = true;

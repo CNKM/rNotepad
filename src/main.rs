@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
-use tao::window::{Fullscreen, ResizeDirection, Window, WindowBuilder};
+use tao::window::{ResizeDirection, Window, WindowBuilder};
 #[cfg(windows)]
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
@@ -937,6 +937,49 @@ fn send_to_js(slot: &Rc<RefCell<Option<WebView>>>, payload: &Value) {
             let _ = webview.evaluate_script(&format!("window.__host && window.__host({});", serialized));
         }
     }
+}
+
+const SESSION_CHUNK_BYTES: usize = 150_000;
+
+/// Sends the remembered session to the page. Small sessions go in one message;
+/// large ones are split into char-boundary-safe chunks so a single script
+/// evaluation never has to carry megabytes of JSON.
+fn send_session_to_js(slot: &Rc<RefCell<Option<WebView>>>, req_id: &Value, session: Option<String>) {
+    let Some(session) = session else {
+        send_to_js(slot, &json!({"type": "sessionData", "reqId": req_id, "session": Value::Null}));
+        return;
+    };
+    if session.len() <= SESSION_CHUNK_BYTES {
+        send_to_js(slot, &json!({"type": "sessionData", "reqId": req_id, "session": session}));
+        return;
+    }
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    while start < session.len() {
+        let mut end = (start + SESSION_CHUNK_BYTES).min(session.len());
+        while end > start && !session.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            break;
+        }
+        chunks.push(&session[start..end]);
+        start = end;
+    }
+    let total = chunks.len();
+    for (index, chunk) in chunks.iter().enumerate() {
+        send_to_js(
+            slot,
+            &json!({
+                "type": "sessionChunk",
+                "chunkId": req_id,
+                "index": index,
+                "total": total,
+                "data": chunk
+            }),
+        );
+    }
+    send_to_js(slot, &json!({"type": "sessionData", "reqId": req_id, "chunked": true}));
 }
 
 fn mtime_ms(path: &Path) -> Option<u64> {
@@ -4287,9 +4330,13 @@ fn main() -> wry::Result<()> {
     if !force_new_window && single_instance::try_hand_off(&initial_paths) {
         return Ok(());
     }
-    assoc_ensure_icons();
-    // Bring the lnkfile verb in line with the `*` verb (shortcut fix for older installs).
-    assoc_sync_lnk_verb();
+    // File-type icons and the shortcut verb are maintenance work; do them off the
+    // startup critical path so the window and WebView2 can appear immediately.
+    std::thread::spawn(|| {
+        assoc_ensure_icons();
+        // Bring the lnkfile verb in line with the `*` verb (shortcut fix for older installs).
+        assoc_sync_lnk_verb();
+    });
 
     let event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
     if !force_new_window && !single_instance::start_server(event_loop.create_proxy()) {
@@ -4374,7 +4421,15 @@ fn main() -> wry::Result<()> {
 
     let webview_slot: Rc<RefCell<Option<WebView>>> = Rc::new(RefCell::new(None));
     let js_ready = Rc::new(Cell::new(false));
-    let store_json = serde_json::to_string(&*store.borrow()).unwrap_or_else(|_| "{}".to_string());
+    // Only the (small) settings map belongs in the initial HTML. The session can
+    // contain hundreds of KB of tab text; embedding it made WebView2's
+    // NavigateToString slow and, past its 2 MB limit, fail at startup. The frontend
+    // fetches the session through IPC once the page is alive.
+    let mut initial_store = serde_json::Map::new();
+    if let Some(settings) = store.borrow().get("rnotepad.settings.v1") {
+        initial_store.insert("rnotepad.settings.v1".to_string(), settings.clone());
+    }
+    let store_json = serde_json::to_string(&initial_store).unwrap_or_else(|_| "{}".to_string());
     let opacity_state: Rc<Cell<(f64, [u8; 3])>> = Rc::new(Cell::new((1.0f64, [13, 15, 18])));
 
     // --- IPC: JS -> Rust ---
@@ -4833,67 +4888,11 @@ fn main() -> wry::Result<()> {
                         let _ = std::process::Command::new(exe).arg("--new-window").spawn();
                     }
                 }
-                "toggleFullscreen" => {
-                    let on = payload.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
-                    if on {
-                        if ipc_window.fullscreen().is_none() {
-                            // Remember the normal rect before entering fullscreen; when the
-                            // window is maximized, geom already holds the pre-maximize rect.
-                            if !win_is_maximized(&ipc_window) {
-                                if let Some(g) = current_normal_geometry(&ipc_window) {
-                                    *ipc_geom.borrow_mut() = g;
-                                }
-                            }
-                            ipc_window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                        }
-                    } else if ipc_window.fullscreen().is_some() {
-                        ipc_window.set_fullscreen(None);
-                        // tao restores the pre-fullscreen placement; when that is a normal
-                        // window, re-apply the explicitly recorded rect so it can never keep
-                        // stale fullscreen bounds after exiting.
-                        if !win_is_maximized(&ipc_window) {
-                            let g = *ipc_geom.borrow();
-                            if let Some(fitted) = restore_normal_geometry(&ipc_window, g) {
-                                *ipc_geom.borrow_mut() = fitted;
-                            }
-                        }
-                    }
-                    let (ov, ot) = ipc_opacity.get();
-                    apply_opacity(&ipc_window, ov, ot);
-                    send_to_js(
-                        &ipc_slot,
-                        &json!({
-                            "type": "winState",
-                            "maximized": win_is_maximized(&ipc_window),
-                            "fullscreen": ipc_window.fullscreen().is_some()
-                        }),
-                    );
-                }
-                "windowDrag" => {
-                    if ipc_window.fullscreen().is_none() {
-                        let _ = ipc_window.drag_window();
-                    }
-                }
-                "windowStartResize" => {
-                    // The WebView2 child covers the whole frameless window, so native
-                    // WM_NCHITTEST at the top-level border never sees the mouse. The page
-                    // overlays thin edge handles and starts the OS resize loop from here.
-                    let dir = payload.get("dir").and_then(|x| x.as_str()).unwrap_or("");
-                    if let Some(d) = resize_direction_for(dir) {
-                        if !win_is_maximized(&ipc_window) && ipc_window.fullscreen().is_none() {
-                            let _ = ipc_window.drag_resize_window(d);
-                        }
-                    }
-                }
-                "windowMinimize" => {
-                    minimize_window(&ipc_window);
-                }
-                "windowToggleMaximize" => {
-                    // Fullscreen is an overlay state: maximize/restore must leave it first,
-                    // otherwise the window would shrink while the fullscreen style stayed
-                    // active and a later F11 would restore the old maximized state. Leaving
-                    // fullscreen first restores the pre-fullscreen state (normal or maximized),
-                    // then the button toggles from there.
+                "toggleFullscreen" | "windowToggleMaximize" => {
+                    // The full-screen menu / F11 deliberately uses the normal maximize/restore
+                    // path. On Windows 10 a borderless-fullscreen transition followed by
+                    // maximize loses the DWM blur-behind accent, which made background windows
+                    // show through sharply like a nested window; direct maximize keeps it.
                     if ipc_window.fullscreen().is_some() {
                         ipc_window.set_fullscreen(None);
                     }
@@ -4929,6 +4928,25 @@ fn main() -> wry::Result<()> {
                         }),
                     );
                 }
+                "windowDrag" => {
+                    if ipc_window.fullscreen().is_none() {
+                        let _ = ipc_window.drag_window();
+                    }
+                }
+                "windowStartResize" => {
+                    // The WebView2 child covers the whole frameless window, so native
+                    // WM_NCHITTEST at the top-level border never sees the mouse. The page
+                    // overlays thin edge handles and starts the OS resize loop from here.
+                    let dir = payload.get("dir").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(d) = resize_direction_for(dir) {
+                        if !win_is_maximized(&ipc_window) && ipc_window.fullscreen().is_none() {
+                            let _ = ipc_window.drag_resize_window(d);
+                        }
+                    }
+                }
+                "windowMinimize" => {
+                    minimize_window(&ipc_window);
+                }
                 "winState" => {
                     send_to_js(
                         &ipc_slot,
@@ -4949,6 +4967,14 @@ fn main() -> wry::Result<()> {
                         .unwrap_or([13, 15, 18]);
                     ipc_opacity.set((value, tint));
                     apply_opacity(&ipc_window, value, tint);
+                }
+                "loadSession" => {
+                    let session = ipc_store
+                        .borrow()
+                        .get(SESSION_KEY)
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    send_session_to_js(&ipc_slot, &req_id, session);
                 }
                 "storeSet" => {
                     let key = payload.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();

@@ -135,6 +135,7 @@
   var scrollSyncLock = null;
   var activeHeadingRaf = 0;
   var pendingReqs = Object.create(null);
+  var sessionChunks = Object.create(null);
 // Shared result cap for every view's literal/regex find (Rust uses the same 50000).
 var FIND_MAX_MATCHES = 50000;
   var updateState = { phase: 'idle', version: '', tag: '', url: '', size: 0, percent: 0, code: '', detail: '' };
@@ -218,9 +219,22 @@ var FIND_MAX_MATCHES = 50000;
   window.__host = function (msg) {
     if (typeof msg === 'string') { try { msg = JSON.parse(msg); } catch (e) { return; } }
     if (!msg || !msg.type) return;
+    if (msg.type === 'sessionChunk') {
+      var sc = sessionChunks[msg.chunkId];
+      if (!sc) { sc = sessionChunks[msg.chunkId] = { parts: new Array(msg.total || 0), got: 0 }; }
+      if (typeof msg.index === 'number' && msg.index >= 0 && msg.index < sc.parts.length && sc.parts[msg.index] === undefined) {
+        sc.parts[msg.index] = msg.data; sc.got++;
+      }
+      return;
+    }
     if (msg.reqId && pendingReqs[msg.reqId]) {
       var cb = pendingReqs[msg.reqId];
       delete pendingReqs[msg.reqId];
+      if (msg.type === 'sessionData' && msg.chunked) {
+        var sc = sessionChunks[msg.reqId];
+        delete sessionChunks[msg.reqId];
+        msg.session = (sc && sc.got === sc.parts.length) ? sc.parts.join('') : null;
+      }
       cb(msg);
       return;
     }
@@ -4216,7 +4230,7 @@ var FIND_MAX_MATCHES = 50000;
       { icon: ICON('replace'), label: tr('替换…'), kbd: 'Ctrl+H', disabled: !getFindTextarea() && !hexFindActive(), action: function () { openFindBar(true); } },
       { icon: ICON('arrow-right-to-line'), label: tr('转到行…'), kbd: 'Ctrl+G', disabled: !getFindTextarea() && !hexFindActive() && !bigTextFindActive(), action: openGotoBar },
       { sep: true },
-      { icon: ICON(state.fullscreen ? 'minimize' : 'maximize'), label: state.fullscreen ? tr('退出全屏') : tr('全屏'), kbd: 'F11', action: toggleFullscreen },
+      { icon: ICON(state.maximized ? 'minimize' : 'maximize'), label: state.maximized ? tr('退出全屏') : tr('全屏'), kbd: 'F11', action: toggleFullscreen },
       { icon: ICON('settings'), label: tr('设置'), action: function () { openSettings(); } },
       { sep: true },
       { icon: ICON('x'), label: tr('退出'), action: function () { window.__confirmClose(); } }
@@ -5214,11 +5228,13 @@ var FIND_MAX_MATCHES = 50000;
   }
 
   // ================= fullscreen =================
+  // Full screen menu / F11 intentionally uses the normal maximize/restore path: a
+  // borderless fullscreen transition followed by maximize loses the Windows 10 blur
+  // accent, making background windows show through sharply like a nested window.
   function toggleFullscreen() {
-    state.fullscreen = !state.fullscreen;
-    document.body.classList.toggle('fullscreen', state.fullscreen);
-    host({ cmd: 'toggleFullscreen', on: state.fullscreen });
-    if (state.fullscreen) showToast(tr('按 F11 退出全屏'));
+    var entering = !state.maximized;
+    host({ cmd: 'windowToggleMaximize' });
+    if (entering) showToast(tr('按 F11 退出全屏'));
   }
 
   // ================= session snapshot =================
@@ -5338,9 +5354,7 @@ var FIND_MAX_MATCHES = 50000;
     loadDraftIntoTab(t2, draftId);
   }
 
-  function restoreSession() {
-    var raw;
-    try { raw = storeGet('rnotepad.session.v1'); } catch (e) { return false; }
+  function restoreSession(raw) {
     if (!raw) return false;
     var data;
     try { data = JSON.parse(raw); } catch (e) { return false; }
@@ -5381,9 +5395,18 @@ var FIND_MAX_MATCHES = 50000;
     // "记忆打开的文件" applies to every window: when a file is clicked in Explorer (or
     // passed on the command line) the tabs left open last time are restored first and
     // the clicked file is added as the active tab next to them.
-    var restored = state.settings.rememberFiles && restoreSession();
-    if (paths && paths.length) { openPaths(paths); return; }
-    if (!restored) newUntitledTab(true);
+    var finish = function(raw) {
+      var restored = state.settings.rememberFiles && restoreSession(raw);
+      if (paths && paths.length) { openPaths(paths); return; }
+      if (!restored) newUntitledTab(true);
+    };
+    if (state.settings.rememberFiles) {
+      request('loadSession', {}, function (res) {
+        finish(res && res.type === 'sessionData' && typeof res.session === 'string' ? res.session : null);
+      });
+    } else {
+      finish(null);
+    }
   }
 
   // ================= app close =================
