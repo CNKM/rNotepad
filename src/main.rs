@@ -653,11 +653,43 @@ mod assoc {
             },
         }
     }
-    const ICON_BYTES: [(&str, &[u8]); 4] = [
-        ("doc", include_bytes!("../assets/file_doc.ico")),
-        ("md", include_bytes!("../assets/file_md.ico")),
-        ("code", include_bytes!("../assets/file_code.ico")),
-        ("data", include_bytes!("../assets/file_data.ico")),
+    /// Per-type icon assets (written as ext_<key>.ico); extensions that share a
+    /// type (e.g. .md / .markdown) share one key.
+    pub const EXT_ICON_BYTES: [(&str, &[u8]); 25] = [
+        ("txt", include_bytes!("../assets/ext_txt.ico")),
+        ("md", include_bytes!("../assets/ext_md.ico")),
+        ("log", include_bytes!("../assets/ext_log.ico")),
+        ("csv", include_bytes!("../assets/ext_csv.ico")),
+        ("json", include_bytes!("../assets/ext_json.ico")),
+        ("xml", include_bytes!("../assets/ext_xml.ico")),
+        ("yaml", include_bytes!("../assets/ext_yaml.ico")),
+        ("toml", include_bytes!("../assets/ext_toml.ico")),
+        ("ini", include_bytes!("../assets/ext_ini.ico")),
+        ("cfg", include_bytes!("../assets/ext_cfg.ico")),
+        ("conf", include_bytes!("../assets/ext_conf.ico")),
+        ("html", include_bytes!("../assets/ext_html.ico")),
+        ("css", include_bytes!("../assets/ext_css.ico")),
+        ("js", include_bytes!("../assets/ext_js.ico")),
+        ("ts", include_bytes!("../assets/ext_ts.ico")),
+        ("py", include_bytes!("../assets/ext_py.ico")),
+        ("rs", include_bytes!("../assets/ext_rs.ico")),
+        ("c", include_bytes!("../assets/ext_c.ico")),
+        ("h", include_bytes!("../assets/ext_h.ico")),
+        ("cpp", include_bytes!("../assets/ext_cpp.ico")),
+        ("java", include_bytes!("../assets/ext_java.ico")),
+        ("sql", include_bytes!("../assets/ext_sql.ico")),
+        ("bat", include_bytes!("../assets/ext_bat.ico")),
+        ("cmd", include_bytes!("../assets/ext_cmd.ico")),
+        ("ps1", include_bytes!("../assets/ext_ps1.ico")),
+    ];
+    /// Extension -> icon key (the text printed on the icon).
+    pub const EXT_ICONS: [(&str, &str); 28] = [
+        (".txt", "txt"), (".md", "md"), (".markdown", "md"), (".log", "log"), (".csv", "csv"),
+        (".json", "json"), (".xml", "xml"), (".yaml", "yaml"), (".yml", "yaml"), (".toml", "toml"),
+        (".ini", "ini"), (".cfg", "cfg"), (".conf", "conf"), (".html", "html"), (".htm", "html"),
+        (".css", "css"), (".js", "js"), (".ts", "ts"), (".py", "py"), (".rs", "rs"),
+        (".c", "c"), (".h", "h"), (".cpp", "cpp"), (".java", "java"), (".sql", "sql"),
+        (".bat", "bat"), (".cmd", "cmd"), (".ps1", "ps1"),
     ];
     const CLASSES: &str = "Software\\Classes\\";
 
@@ -671,9 +703,14 @@ mod assoc {
         }
     }
 
-    fn progid_for(ext: &str) -> &'static str {
-        let cat = category(ext);
-        PROGIDS.iter().find(|p| p.0 == cat).map(|p| p.1).unwrap_or("rNotepad.txt")
+    /// Per-extension ProgID (`rNotepad.<ext>`): every associated extension gets its
+    /// own ProgID so each file type can carry its own DefaultIcon.
+    pub fn progid_for(ext: &str) -> String {
+        format!("rNotepad.{}", ext.trim_start_matches('.').to_ascii_lowercase())
+    }
+
+    fn icon_file_for(ext: &str) -> Option<String> {
+        EXT_ICONS.iter().find(|(e, _)| *e == ext).map(|(_, k)| format!("ext_{k}.ico"))
     }
 
     fn icons_dir() -> Option<std::path::PathBuf> {
@@ -685,8 +722,12 @@ mod assoc {
     pub fn ensure_icons() -> Option<std::path::PathBuf> {
         let dir = icons_dir()?;
         let _ = std::fs::create_dir_all(&dir);
-        for (cat, bytes) in ICON_BYTES {
-            let _ = std::fs::write(dir.join(format!("file_{cat}.ico")), bytes);
+        for (key, bytes) in EXT_ICON_BYTES {
+            let _ = std::fs::write(dir.join(format!("ext_{key}.ico")), bytes);
+        }
+        // Remove icons written by older builds (category icons + the first .txt draft).
+        for legacy in ["file_doc.ico", "file_md.ico", "file_code.ico", "file_data.ico", "file_txt.ico"] {
+            let _ = std::fs::remove_file(dir.join(legacy));
         }
         Some(dir)
     }
@@ -1065,19 +1106,21 @@ mod assoc {
         }
     }
 
-    fn register_progid(root: HKEY, lang: &str) {
+    fn register_progid(root: HKEY, lang: &str, exts: &[String]) {
         let exe = exe_path();
         let dir = ensure_icons();
         unsafe {
-            for (cat, progid, _) in PROGIDS {
+            for ext in exts {
+                let cat = category(ext);
+                let progid = progid_for(ext);
                 let base = format!("{}{}", CLASSES, progid);
                 if let Some(h) = create_key_in(root, &base) {
                     set_sz(h, None, desc_for(cat, lang));
                     let _ = RegCloseKey(h);
                 }
-                let icon = match &dir {
-                    Some(d) => format!("\"{}\",0", d.join(format!("file_{cat}.ico")).display()),
-                    None => format!("\"{}\",0", exe),
+                let icon = match (&dir, icon_file_for(ext)) {
+                    (Some(d), Some(f)) => format!("\"{}\",0", d.join(f).display()),
+                    _ => format!("\"{}\",0", exe),
                 };
                 if let Some(h) = create_key_in(root, &format!("{}\\DefaultIcon", base)) {
                     set_sz(h, None, &icon);
@@ -1123,7 +1166,9 @@ mod assoc {
                 let _ = RegCloseKey(h);
                 if let Some(v) = val {
                     if !v.is_empty() {
-                        return v == progid_for(&ext);
+                        // Legacy category ProgIDs (rNotepad.txt/.md/.code/.data) still count
+                        // as ours until the next "apply" rewrites them per extension.
+                        return v == progid_for(&ext) || PROGIDS.iter().any(|(_, p, _)| *p == v);
                     }
                 }
             }
@@ -1134,9 +1179,9 @@ mod assoc {
     /// Associates every extension in `on`, and removes our ProgID from the remaining
     /// extensions in `all`, under the given registry root.
     fn apply_in(root: HKEY, all: &[String], on: &[String], lang: &str) -> bool {
-        register_progid(root, lang);
         let on_set: Vec<String> = on.iter().filter_map(|e| normalize_ext(e)).collect();
         let all_set: Vec<String> = all.iter().filter_map(|e| normalize_ext(e)).collect();
+        register_progid(root, lang, &all_set);
         let mut ok = true;
         unsafe {
             for ext in &all_set {
@@ -1144,10 +1189,10 @@ mod assoc {
                 let pid = progid_for(ext);
                 if on_set.contains(ext) {
                     if let Some(h) = create_key_in(root, &sub) {
-                        set_sz(h, None, pid);
+                        set_sz(h, None, &pid);
                         let _ = RegCloseKey(h);
                         if let Some(ow) = create_key_in(root, &format!("{}\\OpenWithProgids", sub)) {
-                            set_sz(ow, Some(pid), "");
+                            set_sz(ow, Some(&pid), "");
                             let _ = RegCloseKey(ow);
                         }
                     } else {
@@ -1163,12 +1208,24 @@ mod assoc {
                         let _ = RegCloseKey(h);
                     }
                     if let Some(ow) = open_key_in(root, &format!("{}\\OpenWithProgids", sub), true) {
-                        for (_, progid, _) in PROGIDS {
-                            let pw = wide(progid);
+                        let mut names: Vec<String> = PROGIDS.iter().map(|(_, p, _)| p.to_string()).collect();
+                        names.push(pid.clone());
+                        for progid in names {
+                            let pw = wide(&progid);
                             let _ = RegDeleteValueW(ow, PCWSTR(pw.as_ptr()));
                         }
                         let _ = RegCloseKey(ow);
                     }
+                }
+            }
+            // Drop legacy category ProgIDs (rNotepad.code / rNotepad.data) that no
+            // extension maps to any more; rNotepad.txt / rNotepad.md stay as real
+            // per-extension ProgIDs.
+            for (_, legacy, _) in PROGIDS {
+                if !all_set.iter().any(|e| progid_for(e) == legacy) {
+                    let sub = format!("{}{}", CLASSES, legacy);
+                    let w = wide(&sub);
+                    let _ = RegDeleteTreeW(root, PCWSTR(w.as_ptr()));
                 }
             }
             let _ = SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -1184,8 +1241,9 @@ mod assoc {
         let all_set: Vec<String> = all.iter().filter_map(|e| normalize_ext(e)).collect();
         for ext in &all_set {
             if on_set.contains(ext) {
-                set_user_choice(ext, progid_for(ext));
-                add_assoc_toasts(ext, progid_for(ext));
+                let pid = progid_for(ext);
+                set_user_choice(ext, &pid);
+                add_assoc_toasts(ext, &pid);
             } else {
                 clear_user_choice(ext);
             }
@@ -1816,13 +1874,25 @@ mod tests {
 
     #[test]
     fn every_ui_extension_maps_to_a_registered_progid() {
+        let mut seen: Vec<String> = Vec::new();
         for ext in UI_EXTS {
             let cat = assoc::category(ext);
             assert!(
                 assoc::PROGIDS.iter().any(|(c, _, _)| *c == cat),
-                "no progid for {ext} ({cat})"
+                "no category for {ext} ({cat})"
+            );
+            let pid = assoc::progid_for(ext);
+            assert_eq!(pid, format!("rNotepad.{}", &ext[1..]), "{ext}");
+            assert!(!seen.contains(&pid), "duplicate progid {pid}");
+            seen.push(pid);
+            let key = assoc::EXT_ICONS.iter().find(|(e, _)| *e == ext).map(|(_, k)| *k);
+            assert!(key.is_some(), "no icon mapping for {ext}");
+            assert!(
+                assoc::EXT_ICON_BYTES.iter().any(|(k, _)| Some(*k) == key),
+                "no icon asset for {ext}"
             );
         }
+        assert_eq!(assoc::EXT_ICONS.len(), UI_EXTS.len());
         assert_eq!(assoc::category(".md"), "md");
         assert_eq!(assoc::category(".markdown"), "md");
         for ext in [".js", ".ts", ".css", ".html", ".py", ".rs", ".cpp", ".ps1", ".bat", ".cmd"] {

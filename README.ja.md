@@ -4,17 +4,7 @@
 
 Rust + WebView2 で作られた軽量な Windows デスクトップ用テキスト / Markdown / HTML エディターです。単一の `rNotepad.exe` として配布され、インストールは不要です。
 
-## スクリーンショット
-
 ![rNotepad メイン画面：Markdown 閲覧ビューとアウトライン](docs/screenshots/ja/main.png)
-
-| 分割編集（ソース + ライブプレビュー） | HTML プレビュー |
-| --- | --- |
-| ![分割編集](docs/screenshots/ja/split.png) | ![HTML プレビュー](docs/screenshots/ja/html.png) |
-
-| 設定 | すりガラス風の半透明（ライトテーマ） |
-| --- | --- |
-| ![設定](docs/screenshots/ja/settings.png) | ![半透明](docs/screenshots/ja/acrylic.png) |
 
 ## 機能
 
@@ -33,12 +23,16 @@ Rust + WebView2 で作られた軽量な Windows デスクトップ用テキス�
 - 最近開いたファイル、任意で「開いていたファイルを記憶」によるセッション復元
 - ファイルをウィンドウにドロップして開く、コマンドライン引数でファイルパスを渡して開く
 
+![分割編集：左にソース、右にライブプレビュー](docs/screenshots/ja/split.png)
+
 ### HTML プレビュー
 - `.html` / `.htm` は既定でプレビュー表示
 - `F2` でソース編集、`F3` で分割（ソース + ライブプレビュー）、`Esc` で終了
 - 相対パスの CSS / JS / 画像 / フォントを読み込み可能（組み込みの読み取り専用ローカルプロトコル。現在の HTML ファイルがあるフォルダー内のみアクセス可）
 - アウトライン：ページ内の h1–h6 を抽出
 - 設定 → ファイル → HTML プレビュー → 「スクリプトを実行」：オフにするとプレビューはサンドボックス内で動作し、ページ内スクリプトを実行しません（既定はオン）
+
+![HTML プレビュー](docs/screenshots/ja/html.png)
 
 ### ウィンドウと外観
 - 枠なしウィンドウに自前のタイトルバー、四辺に 1px のアクセントカラーの枠線
@@ -48,9 +42,18 @@ Rust + WebView2 で作られた軽量な Windows デスクトップ用テキス�
 - 表示言語：简体中文 / English / 日本語（設定 → 一般 → 言語、切り替えは即時反映）
 - ウィンドウの位置とサイズを記憶（既定）/ 画面中央に表示、「常に最前面」、全画面表示（`F11`）
 
-### システム連携
-- ファイル関連付け（設定 → ファイル関連付け）：拡張子を選んで管理者権限でシステムに関連付けを書き込みます（UAC の確認あり）。4 つの ProgID と 28 の拡張子、すべて選択 / すべて解除が可能
+| 設定 | すりガラス風の半透明（ライトテーマ） |
+| --- | --- |
+| ![設定](docs/screenshots/ja/settings.png) | ![半透明](docs/screenshots/ja/acrylic.png) |
+
+### ファイル関連付けとファイル種類アイコン
+- 28 の拡張子、それぞれに専用の ProgID（`rNotepad.<拡張子>`）と専用アイコン
+- 25 のファイル種類アイコン（紫の書類アウトライン + 青い種類文字）。exe に埋め込まれ、関連付けの適用時に `%APPDATA%\rNotepad\icons` へ書き出されます
+- ペアの拡張子は同じアイコンを共有：`.md` / `.markdown`（MD）、`.yaml` / `.yml`（YAML）、`.html` / `.htm`（HTML）
+- 設定 → ファイル関連付け：拡張子を選んで「関連付けを適用」を押すと、現在のユーザーの関連付けがすぐに書き込まれ、管理者権限でシステム全体の関連付けも要求されます。Windows の既定アプリ（UserChoice）と「新しいアプリを確認済み」の記録も書き込むため、ファイルをダブルクリックすると直接 rNotepad で開きます
 - 設定とウィンドウの状態は `%APPDATA%\rNotepad\store.json` に保存されます
+
+![rNotepad ファイル種類アイコン](docs/icons.png)
 
 ## キーボードショートカット
 
@@ -111,9 +114,9 @@ build.rs         assets/rnotepad.ico を .res に変換し、アイコンとバ�
 ui/index.html    ページの骨組み（CSS / JS / 設定スナップショット / バージョンはビルド時に埋め込み）
 ui/style.css     スタイル（テーマ変数、すりガラス、レイアウト）
 ui/markdown.js   自己完結型の GFM Markdown レンダラー
-ui/i18n.js        UI 翻訳辞書（English / 日本語）
+ui/i18n.js       UI 翻訳辞書（English / 日本語）
 ui/app.js        フロントエンド：タブ、エディター、プレビュー、検索と置換、設定、メニュー、ショートカット
-assets/          アイコンリソース（rnotepad.ico、ファイル種類別アイコン、48×48 RGBA ウィンドウアイコン）
+assets/          アイコンリソース（メインアイコン rnotepad.ico、25 個のファイル種類アイコン ext_*.ico、48×48 RGBA ウィンドウアイコン）
 dist/            リリース出力フォルダー（バージョン管理対象外）
 CHANGELOG.md     変更履歴
 ```
@@ -123,7 +126,8 @@ CHANGELOG.md     変更履歴
 - フロントエンドの資産は `include_str!` で実行ファイルに埋め込みます。ページと Rust は IPC（`window.ipc.postMessage`）で通信し、設定とウィンドウの状態は Rust が `store.json` に保存します。
 - HTML プレビューは wry のカスタムプロトコル `rnp://`（ページ内では `http://rnp.localhost/p/<パス>` にマッピング）を使用します。要求パスは正規化したうえで、登録済みの HTML ファイルがあるフォルダー内でなければ 403 を返します。
 - すりガラス：透明ウィンドウ + `SetWindowCompositionAttribute`（`ACCENT_ENABLE_BLURBEHIND`）+ CSS の半透明サーフェス変数。不透明度 100% のときは accent を無効化し、不透明な配色に戻します。
-- ファイル関連付けは `--assoc-apply` の昇格モードで `HKLM\Software\Classes` に書き込みます。
+- ファイル関連付け：まず現在のユーザーの関連付け（`HKCU\Software\Classes` と `UserChoice` 既定アプリキー）を書き込み、次に `--assoc-apply` の昇格モードで `HKLM\Software\Classes` にシステム全体の関連付けを書き込みます。
+- ファイル種類アイコン：25 個の `ext_*.ico`（16–256 の 10 サイズ）を `include_bytes!` で埋め込み、起動時または関連付けの適用時に `%APPDATA%\rNotepad\icons` へ書き出します。各拡張子の ProgID の `DefaultIcon` が対応するアイコンを指します。
 
 ## 更新履歴
 
@@ -133,4 +137,6 @@ CHANGELOG.md     変更履歴
 
 - [Notepads](https://github.com/0x7c13/Notepads)：基本機能と操作感の参考
 - mdview：Markdown の閲覧・編集の操作感の参考
-- [Lucide](https://lucide.dev/)：UI とファイルのアイコン
+- [Lucide](https://lucide.dev/)：UI アイコン
+- [Tabler Icons](https://tabler.io/icons)：ファイル種類アイコンのテンプレート（file-type-txt）
+- [Fredoka](https://fonts.google.com/specimen/Fredoka)：ファイル種類アイコンの文字フォント（SIL Open Font License）

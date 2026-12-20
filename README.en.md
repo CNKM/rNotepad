@@ -4,17 +4,7 @@
 
 A lightweight Windows desktop text / Markdown / HTML editor built with Rust + WebView2, shipped as a single `rNotepad.exe` — no installation required.
 
-## Screenshots
-
 ![rNotepad main window: Markdown reading view with outline](docs/screenshots/en/main.png)
-
-| Split edit (source + live preview) | HTML preview |
-| --- | --- |
-| ![Split edit](docs/screenshots/en/split.png) | ![HTML preview](docs/screenshots/en/html.png) |
-
-| Settings | Acrylic transparency (light theme) |
-| --- | --- |
-| ![Settings](docs/screenshots/en/settings.png) | ![Acrylic transparency](docs/screenshots/en/acrylic.png) |
 
 ## Features
 
@@ -33,12 +23,16 @@ A lightweight Windows desktop text / Markdown / HTML editor built with Rust + We
 - Recent files, optional "Remember open files" session restore
 - Drop files onto the window to open; pass file paths on the command line
 
+![Split edit: source on the left + live preview on the right](docs/screenshots/en/split.png)
+
 ### HTML preview
 - `.html` / `.htm` files open in preview view by default
 - `F2` source edit, `F3` split (source + live preview), `Esc` to exit
 - Relative CSS / JS / images / fonts load normally (built-in read-only local resource protocol, restricted to the directory of the current HTML file)
 - Outline: headings h1–h6 extracted from the page
 - Settings → Files → HTML preview → "Run scripts": when off, the preview runs sandboxed without page scripts (on by default)
+
+![HTML preview](docs/screenshots/en/html.png)
 
 ### Window & appearance
 - Frameless window with custom title bar; 1px accent border on all four sides
@@ -48,9 +42,18 @@ A lightweight Windows desktop text / Markdown / HTML editor built with Rust + We
 - Interface language: 简体中文 / English / 日本語 (Settings → General → Language, applied instantly)
 - Remember window position and size (default) / center on screen; "Always on top"; full screen (`F11`)
 
-### System integration
-- File associations (Settings → File association): select extensions and write system associations as administrator (UAC prompt); 4 ProgIDs + 28 extensions, select all / none
+| Settings | Acrylic transparency (light theme) |
+| --- | --- |
+| ![Settings](docs/screenshots/en/settings.png) | ![Acrylic transparency](docs/screenshots/en/acrylic.png) |
+
+### File associations & file-type icons
+- 28 extensions, each with its own ProgID (`rNotepad.<extension>`) and its own icon
+- 25 file-type icons (purple document outline + blue type text), embedded in the exe and written to `%APPDATA%\rNotepad\icons` when associations are applied
+- Paired extensions share one icon: `.md` / `.markdown` (MD), `.yaml` / `.yml` (YAML), `.html` / `.htm` (HTML)
+- Settings → File association: tick extensions and click "Apply association" — current-user associations are written immediately and system-wide associations are requested with administrator rights; Windows default-app entries (UserChoice) and the "new app seen" records are written too, so double-clicking a file opens it in rNotepad directly
 - Settings and window state are stored in `%APPDATA%\rNotepad\store.json`
+
+![rNotepad file-type icons](docs/icons.png)
 
 ## Keyboard shortcuts
 
@@ -113,7 +116,7 @@ ui/style.css     Styles (theme variables, acrylic, layout)
 ui/markdown.js   Self-contained GFM Markdown renderer
 ui/i18n.js       UI translation dictionary (English / Japanese)
 ui/app.js        Front-end logic: tabs, editor, preview, find & replace, settings, menus, shortcuts
-assets/          Icon resources (rnotepad.ico, file type icons, 48×48 RGBA window icons)
+assets/          Icon resources (main icon rnotepad.ico, 25 file-type icons ext_*.ico, 48×48 RGBA window icons)
 dist/            Release output directory (not tracked)
 CHANGELOG.md     Change log
 ```
@@ -123,7 +126,8 @@ CHANGELOG.md     Change log
 - Front-end assets are embedded into the executable with `include_str!`; the page talks to Rust over IPC (`window.ipc.postMessage`), and Rust persists settings and window state to `store.json`.
 - HTML preview uses the wry custom protocol `rnp://` (mapped to `http://rnp.localhost/p/<path>` in the page). Requested paths are canonicalized and must stay inside the registered directory of the HTML file, otherwise 403 is returned.
 - Acrylic: transparent window + `SetWindowCompositionAttribute` (`ACCENT_ENABLE_BLURBEHIND`) + CSS translucent surface variables; at 100% opacity the accent is disabled and opaque colors are restored.
-- File associations are written to `HKLM\Software\Classes` through the elevated `--assoc-apply` mode.
+- File associations: current-user associations (`HKCU\Software\Classes` and the `UserChoice` default-app key) are written first, then system-wide associations are written to `HKLM\Software\Classes` through the elevated `--assoc-apply` mode.
+- File-type icons: 25 `ext_*.ico` files (10 sizes, 16–256) are embedded with `include_bytes!`, written to `%APPDATA%\rNotepad\icons` on startup or when associations are applied, and each extension's ProgID `DefaultIcon` points to its icon.
 
 ## Changelog
 
@@ -133,4 +137,6 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 - [Notepads](https://github.com/0x7c13/Notepads): base features and interaction reference
 - mdview: Markdown reading / editing interaction reference
-- [Lucide](https://lucide.dev/): UI and file icons
+- [Lucide](https://lucide.dev/): UI icons
+- [Tabler Icons](https://tabler.io/icons): file-type icon template (file-type-txt)
+- [Fredoka](https://fonts.google.com/specimen/Fredoka): type text font for the file-type icons (SIL Open Font License)

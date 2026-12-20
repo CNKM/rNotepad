@@ -4,17 +4,7 @@
 
 轻量的 Windows 桌面文本 / Markdown / HTML 编辑器，使用 Rust + WebView2 实现，发布为单个 `rNotepad.exe`，无需安装。
 
-## 截图
-
 ![rNotepad 主界面：Markdown 阅读视图与大纲](docs/screenshots/main.png)
-
-| 分屏编辑（源码 + 实时预览） | HTML 预览 |
-| --- | --- |
-| ![分屏编辑](docs/screenshots/split.png) | ![HTML 预览](docs/screenshots/html.png) |
-
-| 设置 | 毛玻璃透明（浅色主题） |
-| --- | --- |
-| ![设置](docs/screenshots/settings.png) | ![毛玻璃透明](docs/screenshots/acrylic.png) |
 
 ## 功能特性
 
@@ -33,12 +23,16 @@
 - 最近打开、可选「记忆打开的文件」会话恢复
 - 拖放文件到窗口打开；命令行参数传入文件路径打开
 
+![分屏编辑：左侧源码 + 右侧实时预览](docs/screenshots/split.png)
+
 ### HTML 预览
 - 打开 `.html` / `.htm` 默认进入预览视图
 - `F2` 源码编辑、`F3` 分屏（源码 + 实时预览）、`Esc` 退出
 - 相对路径的 CSS / JS / 图片 / 字体可正常加载（内置只读本地资源协议，仅允许访问当前 HTML 文件所在目录）
 - 大纲：提取页面中的 h1–h6
 - 设置 → 文件 → HTML 预览 → 「执行脚本」：关闭后预览在沙箱中运行、不执行页面脚本（默认开启）
+
+![HTML 预览](docs/screenshots/html.png)
 
 ### 窗口与外观
 - 无边框自绘标题栏；四边 1px 强调色描边
@@ -48,9 +42,18 @@
 - 界面语言：简体中文 / English / 日本語（设置 → 常规 → 语言，切换即时生效）
 - 窗口位置与大小记忆（默认）/ 桌面居中；「总在顶层」开关；全屏（`F11`）
 
-### 系统集成
-- 文件关联（设置 → 文件关联）：勾选扩展名后以管理员权限写入系统关联（UAC 确认），4 个 ProgID + 28 个扩展名，可一键全选/全不选
+| 设置 | 毛玻璃透明（浅色主题） |
+| --- | --- |
+| ![设置](docs/screenshots/settings.png) | ![毛玻璃透明](docs/screenshots/acrylic.png) |
+
+### 文件关联与文件类型图标
+- 28 个扩展名，每个扩展名独立 ProgID（`rNotepad.<扩展名>`），各自绑定专属图标
+- 25 个文件类型图标（紫色文档轮廓 + 蓝色类型文字），内嵌在 exe 中，应用关联时写入 `%APPDATA%\rNotepad\icons`
+- 成对扩展名共用图标：`.md` / `.markdown`（MD）、`.yaml` / `.yml`（YAML）、`.html` / `.htm`（HTML）
+- 设置 → 文件关联：勾选扩展名后点「应用关联」，立即写入当前用户关联，并请求管理员权限写入系统级关联；同时写入 Windows 默认应用（UserChoice）与「已见过的新应用」记录，双击文件直接由 rNotepad 打开
 - 设置与窗口状态保存到 `%APPDATA%\rNotepad\store.json`
+
+![rNotepad 文件类型图标](docs/icons.png)
 
 ## 快捷键
 
@@ -113,7 +116,7 @@ ui/style.css     样式（主题变量、毛玻璃、布局）
 ui/markdown.js   自包含 GFM Markdown 渲染器
 ui/i18n.js       界面翻译词典（English / 日本語）
 ui/app.js        前端逻辑：标签、编辑器、预览、查找替换、设置、菜单、快捷键
-assets/          图标资源（rnotepad.ico 及文件类型图标、48×48 RGBA 窗口图标）
+assets/          图标资源（主图标 rnotepad.ico、25 个文件类型图标 ext_*.ico、48×48 RGBA 窗口图标）
 dist/            发布产物目录（不纳入版本管理）
 CHANGELOG.md     更新记录
 ```
@@ -123,7 +126,8 @@ CHANGELOG.md     更新记录
 - 前端资源通过 `include_str!` 内嵌进可执行文件，页面与 Rust 之间用 IPC（`window.ipc.postMessage`）通信；设置与窗口状态由 Rust 写入 `store.json`。
 - HTML 预览使用 wry 自定义协议 `rnp://`（页面中映射为 `http://rnp.localhost/p/<路径>`），请求路径经规范化后必须位于已登记的 HTML 文件所在目录，否则返回 403。
 - 毛玻璃：透明窗口 + `SetWindowCompositionAttribute`（`ACCENT_ENABLE_BLURBEHIND`）+ CSS 半透明表面变量；透明度 100% 时关闭 accent 并恢复不透明配色。
-- 文件关联通过 `--assoc-apply` 提权模式写入 `HKLM\Software\Classes`。
+- 文件关联：先写入当前用户关联（`HKCU\Software\Classes` 与 `UserChoice` 默认应用键），再通过 `--assoc-apply` 提权模式写入 `HKLM\Software\Classes`。
+- 文件类型图标：25 个 `ext_*.ico`（10 档尺寸 16–256）用 `include_bytes!` 内嵌，程序启动或应用关联时写出到 `%APPDATA%\rNotepad\icons`，各扩展名 ProgID 的 `DefaultIcon` 指向对应图标。
 
 ## 更新记录
 
@@ -133,4 +137,6 @@ CHANGELOG.md     更新记录
 
 - [Notepads](https://github.com/0x7c13/Notepads)：基础功能与交互参考
 - mdview：Markdown 阅读 / 编辑交互参考
-- [Lucide](https://lucide.dev/)：界面与文件图标
+- [Lucide](https://lucide.dev/)：界面图标
+- [Tabler Icons](https://tabler.io/icons)：文件类型图标模板（file-type-txt）
+- [Fredoka](https://fonts.google.com/specimen/Fredoka)：文件类型图标文字字体（SIL Open Font License）
