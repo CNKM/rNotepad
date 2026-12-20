@@ -29,14 +29,12 @@ const APP_JS: &str = include_str!("../ui/app.js");
 fn build_html(store_json: &str) -> String {
     // Escape '<' so the injected JSON can never terminate the inline <script>.
     let safe_store = store_json.replace('<', "\\u003c");
-    let sys_accent = system_accent_hex();
     INDEX_HTML
         .replace("/*__STYLE__*/", STYLE_CSS)
         .replace("/*__MARKDOWN_JS__*/", MARKDOWN_JS)
         .replace("/*__I18N__*/", I18N_JS)
         .replace("/*__HIGHLIGHT_JS__*/", HIGHLIGHT_JS)
         .replace("/*__STORE__*/", &safe_store)
-        .replace("/*__SYS_ACCENT__*/", &format!("\"{}\"", sys_accent))
         .replace("/*__VERSION__*/", &format!("\"{}\"", env!("CARGO_PKG_VERSION")))
         .replace("/*__APP_JS__*/", APP_JS)
 }
@@ -2223,28 +2221,6 @@ fn shell_open(target: &str) -> bool {
 #[cfg(not(windows))]
 fn shell_open(_target: &str) -> bool {
     false
-}
-
-/// Windows accent colour used for window frames (DwmGetColorizationColor), as "#rrggbb".
-/// Injected into the page so the CSS window frame matches the system accent like Notepads.
-#[cfg(windows)]
-fn system_accent_hex() -> String {
-    #[link(name = "dwmapi")]
-    unsafe extern "system" {
-        fn DwmGetColorizationColor(colorization: *mut u32, opaque_blend: *mut i32) -> i32;
-    }
-    let mut color: u32 = 0;
-    let mut opaque: i32 = 0;
-    let hr = unsafe { DwmGetColorizationColor(&mut color, &mut opaque) };
-    if hr != 0 || color == 0 {
-        return String::new();
-    }
-    format!("#{:02x}{:02x}{:02x}", (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF)
-}
-
-#[cfg(not(windows))]
-fn system_accent_hex() -> String {
-    String::new()
 }
 
 /// Window / taskbar icon (48x48 RGBA generated alongside the .ico).

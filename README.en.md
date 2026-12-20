@@ -45,7 +45,7 @@ A lightweight Windows desktop text / Markdown / HTML editor built with Rust + We
 ![HTML preview](docs/screenshots/en/html.png)
 
 ### Window & appearance
-- Frameless window with custom title bar; 1px accent border on all four sides
+- Frameless window with custom title bar; all four edges can be dragged to resize
 - Acrylic (background blur) translucent window, opacity slider 30%–100%; 100% restores full opacity
 - Themes: dark / light / follow system; custom accent color
 - UI font and font size (10–24)

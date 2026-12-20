@@ -138,10 +138,7 @@ html, body {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  /* accent frame on all four sides, matching the Windows accent / Notepads look */
-  border: 1px solid var(--win-accent, var(--accent));
 }
-body.maximized #app { border: none; }
 
 /* ---------- frameless resize handles ---------- */
 #resizeHandles { position: fixed; inset: 0; z-index: 100000; pointer-events: none; }

@@ -258,9 +258,6 @@
     var caret = accentCaretColors(accent);
     document.documentElement.style.setProperty('--hex-caret-bg', caret.bg);
     document.documentElement.style.setProperty('--hex-caret-ink', caret.ink);
-    // Window frame + active tab marker follow the Windows accent colour (like Notepads).
-    var winAccent = (typeof window.__sysAccent === 'string' && window.__sysAccent) ? window.__sysAccent : accent;
-    document.documentElement.style.setProperty('--win-accent', winAccent);
   }
   if (systemLightQuery && systemLightQuery.addEventListener) {
     systemLightQuery.addEventListener('change', function () { if (state.settings.theme === 'system') { applyTheme(); applyOpacity(state.settings.opacity); } });
