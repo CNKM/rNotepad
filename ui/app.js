@@ -2560,7 +2560,7 @@
     body.appendChild(ctxWrap);
     var ctxHint = document.createElement('p');
     ctxHint.className = 'assoc-note assoc-ctx-hint';
-    ctxHint.appendChild(document.createTextNode(tr('勾选后立即生效，无需管理员权限：右键任意文件即可选择 rNotepad 打开，rNotepad 也会出现在「打开方式」列表中。')));
+    ctxHint.appendChild(document.createTextNode(tr('无需管理员权限，对任意文件生效。')));
     var ctxStatus = document.createElement('span'); ctxStatus.className = 'assoc-ctx-status';
     ctxHint.appendChild(ctxStatus);
     body.appendChild(ctxHint);
