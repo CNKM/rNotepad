@@ -1,5 +1,13 @@
 # 更新记录
 
+## v0.2.16 — 2026-12-20
+
+- 改进：另存为对话框改用 Windows 原生 IFileSaveDialog——「保存类型」每种文件类型一行（28 种 + 所有文件），不再有合并的「支持的文件」项；当前文件匹配的类型自动排到第一项并选中（demo.js → JavaScript (*.js)），未知扩展名保留原样（data.xyz → XYZ (*.xyz)）
+- 改进：未命名文档（无扩展名）另存为时不预设默认扩展名，文件名保持所输即所得（不再出现 无标题.md / 无标题.*）
+- 新增：切换「保存类型」时文件名框后缀同步变化（无标题 → 文本文件 (*.txt) → 无标题.txt；demo.js → Markdown (*.md) → demo.md）；切到「所有文件 (*.*)」不追加后缀并清除默认扩展名
+- 新增：单测覆盖保存类型过滤列表、默认扩展名与后缀替换逻辑
+
+
 ## v0.2.15 — 2026-12-20
 
 - 新增：语法高亮——按文件扩展名自动识别语言，纯文本编辑器与分屏源码（Markdown / HTML）均支持；覆盖 JS / TS、Python、Rust、C / H / C++、Java、SQL、PowerShell、BAT / CMD、HTML / XML、CSS、JSON、YAML、TOML、INI / CFG / CONF、CSV、LOG 与 Markdown 源码，深色 / 浅色主题各一套配色

@@ -49,6 +49,259 @@ fn lang_of(payload: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Extensions offered under the "Supported files" filter in the Open dialog.
+const SUPPORTED_EXTS: [&str; 30] = [
+    "md", "markdown", "mdown", "mkd", "txt", "log", "ini", "cfg", "conf", "json", "xml", "yaml",
+    "yml", "toml", "csv", "html", "htm", "css", "js", "ts", "py", "rs", "c", "h", "cpp", "java",
+    "sql", "bat", "cmd", "ps1",
+];
+
+/// Extensions that get their own filter line in the Save dialog, in display order
+/// (same order as the file-association list in the settings page).
+const SAVE_EXTS: [&str; 28] = [
+    "txt", "md", "markdown", "log", "ini", "cfg", "conf", "json", "xml", "yaml", "yml", "toml",
+    "csv", "html", "htm", "css", "js", "ts", "py", "rs", "c", "h", "cpp", "java", "sql", "bat",
+    "cmd", "ps1",
+];
+
+/// Type label for a single-extension filter in the Save dialog ("txt" uses the
+/// localized "Text files" label instead).
+fn ext_label(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "md" | "markdown" | "mdown" | "mkd" => "Markdown",
+        "log" => "Log",
+        "ini" => "INI",
+        "cfg" | "conf" => "Config",
+        "json" => "JSON",
+        "xml" => "XML",
+        "yaml" | "yml" => "YAML",
+        "toml" => "TOML",
+        "csv" => "CSV",
+        "html" | "htm" => "HTML",
+        "css" => "CSS",
+        "js" => "JavaScript",
+        "ts" => "TypeScript",
+        "py" => "Python",
+        "rs" => "Rust",
+        "c" => "C",
+        "h" => "C Header",
+        "cpp" => "C++",
+        "java" => "Java",
+        "sql" => "SQL",
+        "bat" | "cmd" => "Batch",
+        "ps1" => "PowerShell",
+        _ => return None,
+    })
+}
+
+/// Filter list for the Save dialog: (filters, selected index (1-based), default extension).
+/// One line per file type, then "All files".
+///
+/// The filter matching the file being saved is selected so "Save As" keeps its own
+/// extension (demo.js stays "JavaScript (*.js)" instead of turning into "demo.js.md").
+/// An untitled document (no extension in the name) selects "All files" and sets no
+/// default extension, so the name is kept exactly as typed (no ".*" / ".txt" suffix).
+fn save_filters(default_name: &str, f_text: &str, f_all: &str) -> (Vec<(String, Vec<String>)>, u32, Option<String>) {
+    let cur_ext = Path::new(default_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty());
+    let mut types: Vec<(String, Vec<String>)> = SAVE_EXTS
+        .iter()
+        .map(|ext| {
+            let label = if *ext == "txt" {
+                f_text.to_string()
+            } else {
+                ext_label(ext).unwrap_or(ext).to_string()
+            };
+            (format!("{} (*.{})", label, ext), vec![ext.to_string()])
+        })
+        .collect();
+    let all_entry = (format!("{} (*.*)", f_all), vec!["*".to_string()]);
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    match cur_ext.as_deref() {
+        None => {
+            out.extend(types);
+            out.push(all_entry);
+            let selected = out.len() as u32;
+            (out, selected, None)
+        }
+        Some(ext) => {
+            match types.iter().position(|(_, exts)| exts[0] == ext) {
+                Some(pos) => out.push(types.remove(pos)),
+                None => {
+                    let label = ext_label(ext).map(str::to_string).unwrap_or_else(|| ext.to_uppercase());
+                    out.push((format!("{} (*.{})", label, ext), vec![ext.to_string()]));
+                }
+            }
+            out.extend(types);
+            out.push(all_entry);
+            (out, 1, Some(ext.to_string()))
+        }
+    }
+}
+
+/// No default extension is set on the Save dialog, so Windows keeps a name typed without
+/// one as-is; append the selected file type's extension instead
+/// ("无标题" + 文本文件 (*.txt) -> "无标题.txt"; "所有文件 (*.*)" adds nothing).
+fn with_type_extension(path: PathBuf, filters: &[(String, Vec<String>)], type_index: u32) -> PathBuf {
+    if path.extension().is_some() {
+        return path;
+    }
+    if let Some(ext) = filters.get(type_index.saturating_sub(1) as usize).and_then(|(_, e)| e.first()) {
+        if ext != "*" {
+            let mut out = path;
+            out.set_extension(ext);
+            return out;
+        }
+    }
+    path
+}
+
+/// Replace (or add) the extension of the file name shown in the Save dialog, keeping any
+/// directory part ("无标题" + txt -> "无标题.txt", "demo.js" + md -> "demo.md").
+fn swap_extension(name: &str, ext: &str) -> String {
+    let (dir, file) = match name.rfind(|c| c == '\\' || c == '/') {
+        Some(i) => (&name[..=i], &name[i + 1..]),
+        None => ("", name),
+    };
+    if file.is_empty() {
+        return name.to_string();
+    }
+    let stem = match file.rfind('.') {
+        Some(i) if i > 0 && file[i + 1..].chars().all(|c| c.is_ascii_alphanumeric()) => &file[..i],
+        _ => file,
+    };
+    format!("{dir}{stem}.{ext}")
+}
+
+/// Dialog events that keep the file name's extension in sync with the selected file
+/// type while the Save dialog is open: picking "Markdown (*.md)" turns 无标题 into
+/// 无标题.md (and demo.js into demo.md), "所有文件 (*.*)" adds nothing.
+#[cfg(windows)]
+mod save_events {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FDE_OVERWRITE_RESPONSE, FDE_SHAREVIOLATION_RESPONSE, IFileDialog, IFileDialogEvents, IFileDialogEvents_Impl, IShellItem,
+    };
+    use windows::core::{HSTRING, Ref, Result, implement};
+
+    #[implement(IFileDialogEvents)]
+    pub struct SaveDialogEvents {
+        pub filters: Vec<(String, Vec<String>)>,
+    }
+
+    impl IFileDialogEvents_Impl for SaveDialogEvents_Impl {
+        fn OnFileOk(&self, _pfd: Ref<'_, IFileDialog>) -> Result<()> {
+            Ok(())
+        }
+        fn OnFolderChanging(&self, _pfd: Ref<'_, IFileDialog>, _psifolder: Ref<'_, IShellItem>) -> Result<()> {
+            Ok(())
+        }
+        fn OnFolderChange(&self, _pfd: Ref<'_, IFileDialog>) -> Result<()> {
+            Ok(())
+        }
+        fn OnSelectionChange(&self, _pfd: Ref<'_, IFileDialog>) -> Result<()> {
+            Ok(())
+        }
+        fn OnShareViolation(&self, _pfd: Ref<'_, IFileDialog>, _psi: Ref<'_, IShellItem>) -> Result<FDE_SHAREVIOLATION_RESPONSE> {
+            Ok(FDE_SHAREVIOLATION_RESPONSE(0)) // FDESVR_DEFAULT: standard prompt
+        }
+        fn OnTypeChange(&self, pfd: Ref<'_, IFileDialog>) -> Result<()> {
+            let Ok(dialog) = pfd.ok() else { return Ok(()) };
+            unsafe {
+                let Ok(index) = dialog.GetFileTypeIndex() else { return Ok(()) };
+                let Some(slot) = (index as usize).checked_sub(1) else { return Ok(()) };
+                let Some(ext) = self.filters.get(slot).and_then(|(_, e)| e.first()).cloned() else {
+                    return Ok(());
+                };
+                if ext == "*" {
+                    let _ = dialog.SetDefaultExtension(&HSTRING::from(""));
+                    return Ok(());
+                }
+                let _ = dialog.SetDefaultExtension(&HSTRING::from(ext.as_str()));
+                if let Ok(name) = dialog.GetFileName() {
+                    let current = name.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
+                    let next = crate::swap_extension(&current, &ext);
+                    if next != current {
+                        let _ = dialog.SetFileName(&HSTRING::from(next.as_str()));
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn OnOverwrite(&self, _pfd: Ref<'_, IFileDialog>, _psi: Ref<'_, IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
+            Ok(FDE_OVERWRITE_RESPONSE(0)) // FDEOR_DEFAULT: standard prompt
+        }
+    }
+}
+
+/// Native Save dialog (IFileSaveDialog) used instead of rfd so the filter list and the
+/// default extension can be set independently. rfd always derives the dialog's default
+/// extension from the first filter, which turns an untitled document into
+/// "无标题.*" when "All files" is the first filter; here no default extension is set
+/// unless the file already has one.
+#[cfg(windows)]
+fn save_file_dialog(filters: &[(String, Vec<String>)], selected: u32, default_name: &str, default_ext: Option<&str>) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileDialogEvents, IFileSaveDialog, SIGDN_FILESYSPATH};
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let owned = init.is_ok();
+        let result = (|| -> windows::core::Result<Option<PathBuf>> {
+            let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            let labels: Vec<HSTRING> = filters.iter().map(|(l, _)| HSTRING::from(l.as_str())).collect();
+            let patterns: Vec<HSTRING> = filters
+                .iter()
+                .map(|(_, exts)| HSTRING::from(exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";")))
+                .collect();
+            let specs: Vec<COMDLG_FILTERSPEC> = labels
+                .iter()
+                .zip(patterns.iter())
+                .map(|(l, p)| COMDLG_FILTERSPEC { pszName: PCWSTR(l.as_ptr()), pszSpec: PCWSTR(p.as_ptr()) })
+                .collect();
+            dialog.SetFileTypes(&specs)?;
+            dialog.SetFileTypeIndex(selected.max(1))?;
+            dialog.SetFileName(&HSTRING::from(default_name))?;
+            if let Some(ext) = default_ext {
+                dialog.SetDefaultExtension(&HSTRING::from(ext))?;
+            }
+            let events: IFileDialogEvents = save_events::SaveDialogEvents { filters: filters.to_vec() }.into();
+            let cookie = dialog.Advise(&events).unwrap_or(0);
+            let shown = dialog.Show(None);
+            if cookie != 0 {
+                let _ = dialog.Unadvise(cookie);
+            }
+            if shown.is_err() {
+                return Ok(None); // cancelled
+            }
+            let item = dialog.GetResult()?;
+            let name: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
+            if path.is_empty() {
+                return Ok(None);
+            }
+            let path = PathBuf::from(path);
+            Ok(Some(match dialog.GetFileTypeIndex() {
+                Ok(index) if index >= 1 => with_type_extension(path, filters, index),
+                _ => path,
+            }))
+        })();
+        if owned {
+            CoUninitialize();
+        }
+        result.unwrap_or(None)
+    }
+}
+
 /// WebView2 keeps its profile (cache, GPU data, ...) here instead of next to
 /// the exe, so the program folder stays a single file.
 fn webview_data_dir() -> PathBuf {
@@ -1486,7 +1739,7 @@ fn main() -> wry::Result<()> {
                         _ => ("支持的文件", "所有文件"),
                     };
                     let files = rfd::FileDialog::new()
-                        .add_filter(f_supported, &["md", "markdown", "mdown", "mkd", "txt", "log", "ini", "cfg", "conf", "json", "xml", "yaml", "yml", "toml", "csv", "html", "htm", "css", "js", "ts", "py", "rs", "c", "h", "cpp", "java", "sql", "bat", "cmd", "ps1"])
+                        .add_filter(f_supported, &SUPPORTED_EXTS)
                         .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
                         .add_filter(f_all, &["*"])
                         .pick_files();
@@ -1538,12 +1791,8 @@ fn main() -> wry::Result<()> {
                             "ja" => ("テキストファイル", "すべてのファイル"),
                             _ => ("文本文件", "所有文件"),
                         };
-                        path = rfd::FileDialog::new()
-                            .add_filter("Markdown", &["md"])
-                            .add_filter(f_text, &["txt"])
-                            .add_filter(f_all, &["*"])
-                            .set_file_name(&default_name)
-                            .save_file();
+                        let (filters, selected, default_ext) = save_filters(&default_name, f_text, f_all);
+                        path = save_file_dialog(&filters, selected, &default_name, default_ext.as_deref());
                     }
                     if let Some(p) = path {
                         let bytes = encode_text(&content, &encoding, &line_ending);
@@ -1918,5 +2167,50 @@ mod tests {
             seen.push(progid);
         }
         assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn save_dialog_filters_follow_the_file_extension() {
+        // Untitled document: one line per file type, "All files" selected, no default
+        // extension (so the name stays "无标题" without any suffix).
+        let (f, selected, ext) = super::save_filters("无标题", "文本文件", "所有文件");
+        assert_eq!(f.len(), super::SAVE_EXTS.len() + 1);
+        assert_eq!(f[0].0, "文本文件 (*.txt)");
+        assert_eq!(f[1].0, "Markdown (*.md)");
+        assert_eq!(f.last().unwrap().0, "所有文件 (*.*)");
+        assert_eq!(f.last().unwrap().1, vec!["*".to_string()]);
+        assert_eq!(selected as usize, f.len());
+        assert!(ext.is_none());
+        assert!(f.iter().all(|(_, exts)| exts.len() == 1), "one extension per line");
+        // Save As on an existing file selects its own type and keeps its extension.
+        let (f, selected, ext) = super::save_filters("demo.js", "Text files", "All files");
+        assert_eq!(f[0].0, "JavaScript (*.js)");
+        assert_eq!(f[0].1, vec!["js".to_string()]);
+        assert_eq!(selected, 1);
+        assert_eq!(ext.as_deref(), Some("js"));
+        assert_eq!(f.iter().filter(|(_, e)| e[0] == "js").count(), 1);
+        // Unknown extension keeps itself instead of being turned into .md/.txt.
+        let (f, selected, ext) = super::save_filters("data.xyz", "文本文件", "所有文件");
+        assert_eq!(f[0].0, "XYZ (*.xyz)");
+        assert_eq!(f[0].1, vec!["xyz".to_string()]);
+        assert_eq!(selected, 1);
+        assert_eq!(ext.as_deref(), Some("xyz"));
+        // Name without extension behaves like an untitled document.
+        let (f, selected, ext) = super::save_filters("Makefile", "文本文件", "所有文件");
+        assert_eq!(selected as usize, super::SAVE_EXTS.len() + 1);
+        assert!(ext.is_none());
+        // Saving "无标题" appends the selected type's extension, except for "All files".
+        let p = std::path::PathBuf::from;
+        assert_eq!(super::with_type_extension(p("无标题"), &f, selected), p("无标题"));
+        assert_eq!(super::with_type_extension(p("无标题"), &f, 1), p("无标题.txt"));
+        assert_eq!(super::with_type_extension(p("无标题.txt"), &f, 1), p("无标题.txt"));
+        let (f, selected, _) = super::save_filters("demo.js", "文本文件", "所有文件");
+        assert_eq!(super::with_type_extension(p("demo.js"), &f, selected), p("demo.js"));
+        // Changing the file type in the dialog swaps the extension in the name box.
+        assert_eq!(super::swap_extension("无标题", "md"), "无标题.md");
+        assert_eq!(super::swap_extension("无标题.txt", "md"), "无标题.md");
+        assert_eq!(super::swap_extension("demo.js", "txt"), "demo.txt");
+        assert_eq!(super::swap_extension("v1.2 notes", "txt"), "v1.2 notes.txt");
+        assert_eq!(super::swap_extension("", "txt"), "");
     }
 }

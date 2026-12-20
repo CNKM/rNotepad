@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "rnotepad"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "arboard",
  "base64",
@@ -1794,6 +1794,7 @@ dependencies = [
  "serde_json",
  "tao",
  "windows",
+ "windows-core",
  "wry",
 ]
 
