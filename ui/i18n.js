@@ -313,7 +313,11 @@ window.__i18n = {
     '点击检查更新': 'Click to check for updates',
     '正在检查新版本…': 'Checking for a new version…',
     '新版本 {0} 已就绪，点击更新': 'Version {0} is ready; click to update',
-    '更新失败，点击重试': 'Update failed; click to retry'
+    '更新失败，点击重试': 'Update failed; click to retry',
+    '放弃未保存的更改？': 'Discard unsaved changes?',
+    '“{0}”有未保存的更改，继续将丢失这些更改。': '"{0}" has unsaved changes. Continuing will lose them.',
+    '放弃更改并继续': 'Discard changes and continue',
+    '匹配项超过 50000 个，请缩小查找范围后再全部替换': 'More than 50000 matches; narrow the search before replacing all'
   },
   ja: {
     '菜单': 'メニュー',
@@ -626,6 +630,10 @@ window.__i18n = {
     '点击检查更新': 'クリックして更新を確認',
     '正在检查新版本…': '新しいバージョンを確認中…',
     '新版本 {0} 已就绪，点击更新': 'バージョン {0} の準備ができました。クリックして更新',
-    '更新失败，点击重试': '更新に失敗しました。クリックして再試行'
+    '更新失败，点击重试': '更新に失敗しました。クリックして再試行',
+    '放弃未保存的更改？': '未保存の変更を破棄しますか？',
+    '“{0}”有未保存的更改，继续将丢失这些更改。': '「{0}」には未保存の変更があります。続行するとこれらの変更は失われます。',
+    '放弃更改并继续': '変更を破棄して続行',
+    '匹配项超过 50000 个，请缩小查找范围后再全部替换': '一致件数が 50000 件を超えています。検索範囲を絞ってからすべて置換してください'
   }
 };

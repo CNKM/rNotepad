@@ -1545,7 +1545,8 @@ fn read_text_rows(path: &Path, idx: &TextIndex, start_row: usize, count: usize) 
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    // Match the JS `\b` semantics used by the normal editor and the paged hex search.
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -1565,6 +1566,19 @@ fn row_col_for_byte(idx: &TextIndex, byte_off: u64, unit_bytes: u64) -> (usize, 
     (row, col)
 }
 
+/// First visual row of a 1-based logical line, or None when out of range.
+fn row_for_line(idx: &TextIndex, line: u32) -> Option<usize> {
+    if line == 0 || line > idx.lines {
+        return None;
+    }
+    let row = idx.row_lines.partition_point(|&l| l < line);
+    if row < idx.row_lines.len() && idx.row_lines[row] == line {
+        Some(row)
+    } else {
+        None
+    }
+}
+
 /// ASCII query over a UTF-16 file: scans raw 16-bit units, no decoding.
 fn find_text_utf16_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: bool, whole_word: bool) -> std::io::Result<Vec<(usize, usize, usize)>> {
     let le = idx.kind == TextEncKind::Utf16Le;
@@ -1579,13 +1593,18 @@ fn find_text_utf16_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
     if bom > 0 {
         f.seek(SeekFrom::Start(bom))?;
     }
-    let carry_units = nlen.max(1);
+    // Keep nlen + 1 units of overlap: one unit before a possible match plus the match
+    // itself. A match ending exactly at a non-final chunk edge is deferred until the
+    // next chunk supplies the following unit, so whole-word checks see it.
+    let carry_units = nlen + 1;
     let chunk_units = 2 * 1024 * 1024; // 4 MiB of units
     let mut buf = vec![0u8; (chunk_units + carry_units) * 2];
     let mut carried = 0usize;
     let mut data_start_unit: u64 = 0; // absolute unit index of the first unit in `buf`
     loop {
+        let capacity_bytes = buf.len() - carried * 2;
         let got = read_full(&mut f, &mut buf[carried * 2..])?;
+        let at_eof = got < capacity_bytes;
         let units = carried + got / 2;
         if units == 0 {
             break;
@@ -1595,11 +1614,16 @@ fn find_text_utf16_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
             let u = if le { u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]) } else { u16::from_be_bytes([buf[i * 2], buf[i * 2 + 1]]) };
             data.push(u);
         }
-        // Start index 0 on the first chunk; later chunks keep exactly `nlen` units of
-        // overlap, so starts before index 1 were already checked by the previous chunk.
+        // Start index 0 on the first chunk; later chunks keep one extra leading unit so
+        // starts before index 1 were already checked by the previous chunk.
         let scan_from = if data_start_unit == 0 { 0 } else { 1 };
         let mut i = scan_from;
         while i + nlen <= units {
+            if i + nlen == units && !at_eof {
+                // The next unit is not in this chunk yet; re-check this start next round.
+                i += 1;
+                continue;
+            }
             let first = if match_case { data[i] } else { fold_ascii_u16(data[i]) };
             if first == needle[0] {
                 let mut ok = true;
@@ -1629,10 +1653,10 @@ fn find_text_utf16_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
             }
             i += 1;
         }
-        if got == 0 {
+        if at_eof {
             break;
         }
-        // keep the last `carry_units` units for matches straddling the chunk boundary
+        // Keep the last `carry_units` units for matches straddling the chunk boundary.
         let keep = carry_units.min(units);
         let tail_start = units - keep;
         for j in 0..keep {
@@ -1658,13 +1682,17 @@ fn find_text_bytes_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
     if bom > 0 {
         f.seek(SeekFrom::Start(bom))?;
     }
-    let carry_bytes = nlen.max(1);
+    // Keep nlen + 1 bytes of overlap (one byte before the match plus the match) and defer
+    // matches ending at a non-final chunk edge until the following byte is available.
+    let carry_bytes = nlen + 1;
     let chunk_bytes = 2 * 1024 * 1024;
     let mut buf = vec![0u8; chunk_bytes + carry_bytes];
     let mut carried = 0usize;
     let mut data_start_byte: u64 = 0;
     loop {
+        let capacity_bytes = buf.len() - carried;
         let got = read_full(&mut f, &mut buf[carried..])?;
+        let at_eof = got < capacity_bytes;
         let len = carried + got;
         if len == 0 {
             break;
@@ -1673,6 +1701,11 @@ fn find_text_bytes_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
         let scan_from = if data_start_byte == 0 { 0 } else { 1 };
         let mut i = scan_from;
         while i + nlen <= len {
+            if i + nlen == len && !at_eof {
+                // The next byte is not in this chunk yet; re-check this start next round.
+                i += 1;
+                continue;
+            }
             let first = if match_case { data[i] } else { data[i].to_ascii_lowercase() };
             if first == needle[0] {
                 let mut ok = true;
@@ -1701,7 +1734,7 @@ fn find_text_bytes_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
             }
             i += 1;
         }
-        if got == 0 {
+        if at_eof {
             break;
         }
         let keep = carry_bytes.min(len);
@@ -1793,9 +1826,25 @@ fn find_text_rows(path: &Path, idx: &TextIndex, query: &str, match_case: bool, w
                     }
                     b
                 };
+                let after = combined[end_byte..].chars().next().or_else(|| {
+                    if !whole_word { return None; }
+                    // A match ending at a wrapped-row boundary continues on the next row
+                    // of the same logical line; fetch that first character for the check.
+                    if ri + 1 < rows.len() {
+                        let (nt, nline, _) = &rows[ri + 1];
+                        return if *nline == *line { nt.chars().next() } else { None };
+                    }
+                    if page + rows.len() < total {
+                        if let Ok(nr) = read_text_rows(path, idx, page + rows.len(), 1) {
+                            if let Some((nt, nline, _)) = nr.first() {
+                                if *nline == *line { return nt.chars().next(); }
+                            }
+                        }
+                    }
+                    None
+                });
                 let ok = !whole_word || {
                     let before = combined[..start_byte].chars().next_back();
-                    let after = combined[end_byte..].chars().next();
                     !before.map(is_word_char).unwrap_or(false) && !after.map(is_word_char).unwrap_or(false)
                 };
                 if ok {
@@ -2094,10 +2143,18 @@ fn encode_text(text: &str, encoding: &str, eol: &str) -> Vec<u8> {
     }
 }
 
+/// A single Windows file name (no directory components, no forbidden characters).
+fn valid_rename_name(name: &str) -> bool {
+    if name.trim().is_empty() || name == "." || name == ".." || name.starts_with(' ') || name.ends_with(' ') || name.ends_with('.') {
+        return false;
+    }
+    !name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+}
+
 /// Parse "#rrggbb" into RGB bytes.
 fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
     let h = s.trim().trim_start_matches('#');
-    if h.len() != 6 {
+    if h.len() != 6 || !h.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&h[0..2], 16).ok()?;
@@ -3334,9 +3391,10 @@ mod updater {
     // how the rest of the system accesses the network.
     const INTERNET_OPEN_TYPE_PRECONFIG: u32 = 0;
 
-    static CHECKING: AtomicBool = AtomicBool::new(false);
-    static DOWNLOADING: AtomicBool = AtomicBool::new(false);
-    static APPLYING: AtomicBool = AtomicBool::new(false);
+    // One updater operation at a time (check, download or apply). A single slot avoids
+    // leaving one of several per-operation flags stuck when a concurrent request is
+    // rejected as busy.
+    static BUSY: AtomicBool = AtomicBool::new(false);
     static READY: Mutex<Option<ReadyUpdate>> = Mutex::new(None);
 
     #[derive(Clone)]
@@ -3663,13 +3721,13 @@ mod updater {
     }
 
     pub fn check_async(proxy: EventLoopProxy<UserEvent>) {
-        if CHECKING.swap(true, Ordering::SeqCst) || DOWNLOADING.load(Ordering::SeqCst) || APPLYING.load(Ordering::SeqCst) {
+        if BUSY.swap(true, Ordering::SeqCst) {
             emit_error(&proxy, "busy", "");
             return;
         }
         std::thread::spawn(move || {
             let res = check_latest();
-            CHECKING.store(false, Ordering::SeqCst);
+            BUSY.store(false, Ordering::SeqCst);
             match res {
                 Ok(Some(info)) => emit(&proxy, json!({
                     "type": "update", "state": "available",
@@ -3783,13 +3841,13 @@ mod updater {
             emit_error(&proxy, "download", "invalid download URL");
             return;
         }
-        if DOWNLOADING.swap(true, Ordering::SeqCst) || CHECKING.load(Ordering::SeqCst) || APPLYING.load(Ordering::SeqCst) {
+        if BUSY.swap(true, Ordering::SeqCst) {
             emit_error(&proxy, "busy", "");
             return;
         }
         std::thread::spawn(move || {
             let res = download_and_stage(&proxy, &url, &version, &tag, expected_size);
-            DOWNLOADING.store(false, Ordering::SeqCst);
+            BUSY.store(false, Ordering::SeqCst);
             match res {
                 Ok(ready) => {
                     *READY.lock().unwrap() = Some(ready.clone());
@@ -3880,14 +3938,14 @@ mod updater {
                 return;
             }
         };
-        if APPLYING.swap(true, Ordering::SeqCst) || CHECKING.load(Ordering::SeqCst) || DOWNLOADING.load(Ordering::SeqCst) {
+        if BUSY.swap(true, Ordering::SeqCst) {
             emit_error(&proxy, "busy", "");
             return;
         }
         std::thread::spawn(move || match apply_and_restart(&ready, win_state, session) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
-                APPLYING.store(false, Ordering::SeqCst);
+                BUSY.store(false, Ordering::SeqCst);
                 emit_error(&proxy, e.code, e.detail);
             }
         });
@@ -4120,7 +4178,7 @@ fn main() -> wry::Result<()> {
                     );
                     send_to_js(
                         &ipc_slot,
-                        &json!({"type": "winState", "maximized": ipc_window.is_maximized()}),
+                        &json!({"type": "winState", "maximized": win_is_maximized(&ipc_window)}),
                     );
                     let pending: Vec<String> = ipc_pending.borrow_mut().drain(..).collect();
                     if !pending.is_empty() {
@@ -4180,6 +4238,7 @@ fn main() -> wry::Result<()> {
                     let whole_word = payload.get("wholeWord").and_then(|x| x.as_bool()).unwrap_or(false);
                     let msg = match find_hex_lines(Path::new(&path_str), &query, match_case, whole_word) {
                         Ok(matches) => {
+                            let capped = matches.len() >= HEX_FIND_MAX_MATCHES;
                             let arr: Vec<Value> = matches
                                 .iter()
                                 .map(|(line, col, len)| json!([line, col, len]))
@@ -4188,7 +4247,8 @@ fn main() -> wry::Result<()> {
                                 "type": "hexMatches",
                                 "reqId": req_id,
                                 "path": path_str,
-                                "matches": arr
+                                "matches": arr,
+                                "capped": capped
                             })
                         }
                         Err(e) => json!({
@@ -4217,6 +4277,28 @@ fn main() -> wry::Result<()> {
                                 "rows": arr
                             })
                         }
+                        Err(e) => json!({
+                            "type": "textError",
+                            "reqId": req_id,
+                            "path": path_str,
+                            "error": format!("{}", e)
+                        }),
+                    };
+                    send_to_js(&ipc_slot, &msg);
+                }
+                "textLineRow" => {
+                    let path_str = payload.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let enc = payload.get("encoding").and_then(|x| x.as_str()).unwrap_or("utf-8").to_string();
+                    let line = payload.get("line").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    let path = PathBuf::from(&path_str);
+                    let msg = match get_text_index(&path, &path_str, &enc) {
+                        Ok(idx) => json!({
+                            "type": "textLineRow",
+                            "reqId": req_id,
+                            "path": path_str,
+                            "line": line,
+                            "row": row_for_line(&idx, line)
+                        }),
                         Err(e) => json!({
                             "type": "textError",
                             "reqId": req_id,
@@ -4387,12 +4469,17 @@ fn main() -> wry::Result<()> {
                     let old = payload.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let new_name = payload.get("newName").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let old_path = PathBuf::from(&old);
+                    let trimmed = new_name.trim();
                     let result = match old_path.parent() {
-                        Some(dir) if !new_name.trim().is_empty() => {
-                            let new_path = dir.join(new_name.trim());
-                            match fs::rename(&old_path, &new_path) {
-                                Ok(_) => Ok(new_path),
-                                Err(e) => Err(format!("{}", e)),
+                        Some(dir) if valid_rename_name(trimmed) => {
+                            let new_path = dir.join(trimmed);
+                            if new_path == old_path {
+                                Ok(new_path)
+                            } else {
+                                match fs::rename(&old_path, &new_path) {
+                                    Ok(_) => Ok(new_path),
+                                    Err(e) => Err(format!("{}", e)),
+                                }
                             }
                         }
                         _ => Err("invalid_name".to_string()),
@@ -4539,7 +4626,7 @@ fn main() -> wry::Result<()> {
                 "winState" => {
                     send_to_js(
                         &ipc_slot,
-                        &json!({"type": "winState", "reqId": req_id, "maximized": ipc_window.is_maximized()}),
+                        &json!({"type": "winState", "reqId": req_id, "maximized": win_is_maximized(&ipc_window)}),
                     );
                 }
                 "setOpacity" => {
@@ -4799,6 +4886,23 @@ mod tests {
     }
 
     #[test]
+    fn rename_names_and_hex_colors_are_validated() {
+        assert!(super::valid_rename_name("notes.md"));
+        assert!(super::valid_rename_name("我的 笔记.txt"));
+        assert!(!super::valid_rename_name(""));
+        assert!(!super::valid_rename_name("."));
+        assert!(!super::valid_rename_name(".."));
+        assert!(!super::valid_rename_name("a/b.txt"));
+        assert!(!super::valid_rename_name("a\\b.txt"));
+        assert!(!super::valid_rename_name("bad:name"));
+        assert!(!super::valid_rename_name("trailing."));
+        assert!(!super::valid_rename_name("trailing "));
+        assert_eq!(super::parse_hex_rgb("#0d0f12"), Some([13, 15, 18]));
+        assert_eq!(super::parse_hex_rgb("zzzzzz"), None);
+        assert_eq!(super::parse_hex_rgb("ééé"), None); // must not panic on UTF-8 slicing
+    }
+
+    #[test]
     fn saved_geometry_fits_current_work_area() {
         // 3840x2160 saved on a 4K screen no longer fits a 3840x2090 work area (taskbar).
         assert_eq!(fit_rect_to_work_area(-289, 74, 3840, 2160, 0, 0, 3840, 2090), None);
@@ -5013,6 +5117,11 @@ mod tests {
         assert_eq!(idx.lines, 4);
         assert_eq!(&idx.row_lines[..], &[1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 4]);
         assert_eq!(&idx.row_cols[..], &[1, 201, 401, 601, 801, 1001, 1201, 1401, 1601, 1, 1, 1]);
+        assert_eq!(super::row_for_line(&idx, 1), Some(0));
+        assert_eq!(super::row_for_line(&idx, 2), Some(9));
+        assert_eq!(super::row_for_line(&idx, 4), Some(11));
+        assert_eq!(super::row_for_line(&idx, 0), None);
+        assert_eq!(super::row_for_line(&idx, 5), None);
         let rows = super::read_text_rows(&p, &idx, 0, 20).unwrap();
         assert_eq!(rows.len(), 12);
         assert_eq!(rows[0].0.chars().count(), 200);
@@ -5110,6 +5219,45 @@ mod tests {
         assert_eq!(mb, vec![(edge / 200, edge % 200, 8)]);
         assert!(super::find_text_rows(&r, &idxb, "NOWHERE", false, false).unwrap().is_empty());
         let _ = std::fs::remove_file(&r);
+
+        // Whole-word search must see the character after a match even when the match ends
+        // exactly at a read-chunk boundary or at the end of a wrapped row.
+        let w = std::env::temp_dir().join(format!("rnotepad_bigtext_whole_{}.txt", std::process::id()));
+        let chunk = 2 * 1024 * 1024 + 6; // first read buffer size for a 5-byte query
+        let mut bigw = vec![b' '; 5 * 1024 * 1024];
+        bigw[100..105].copy_from_slice(b"TOKEN");
+        bigw[chunk - 5..chunk].copy_from_slice(b"TOKEN");
+        bigw[chunk] = b'x';
+        std::fs::write(&w, &bigw).unwrap();
+        let (lw, _) = super::resolve_text_encoding(&w, "auto").unwrap();
+        let idxw = super::build_text_index(&w, &w.to_string_lossy(), &lw).unwrap();
+        assert_eq!(super::find_text_rows(&w, &idxw, "TOKEN", true, true).unwrap(), vec![(0, 100, 5)]);
+        assert_eq!(super::find_text_rows(&w, &idxw, "TOKEN", true, false).unwrap().len(), 2);
+        let _ = std::fs::remove_file(&w);
+
+        let u = std::env::temp_dir().join(format!("rnotepad_bigtext_whole16_{}.txt", std::process::id()));
+        let cap_units = 2 * 1024 * 1024 + 6;
+        let mut units = vec![b' ' as u16; 3 * 1024 * 1024];
+        for k in 0..5 { units[100 + k] = b"TOKEN"[k] as u16; }
+        for k in 0..5 { units[cap_units - 5 + k] = b"TOKEN"[k] as u16; }
+        units[cap_units] = b'x' as u16;
+        let mut bytes16 = vec![0xFF, 0xFE];
+        for v in &units { bytes16.extend_from_slice(&v.to_le_bytes()); }
+        std::fs::write(&u, &bytes16).unwrap();
+        let idxu = super::build_text_index(&u, &u.to_string_lossy(), "utf-16le").unwrap();
+        assert_eq!(super::find_text_utf16_ascii(&u, &idxu, "TOKEN", true, true).unwrap(), vec![(0, 100, 5)]);
+        let _ = std::fs::remove_file(&u);
+
+        let ww = std::env::temp_dir().join(format!("rnotepad_bigtext_wrapword_{}.txt", std::process::id()));
+        let mut line = vec![b' '; 300];
+        line[50..56].copy_from_slice(b"needle");
+        line[194..200].copy_from_slice(b"needle");
+        line[200] = b'x';
+        std::fs::write(&ww, &line).unwrap();
+        let (lww, _) = super::resolve_text_encoding(&ww, "auto").unwrap();
+        let idxww = super::build_text_index(&ww, &ww.to_string_lossy(), &lww).unwrap();
+        assert_eq!(super::find_text_rows(&ww, &idxww, "needle", true, true).unwrap(), vec![(0, 50, 6)]);
+        let _ = std::fs::remove_file(&ww);
     }
 
     #[test]

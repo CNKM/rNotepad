@@ -180,6 +180,7 @@
     applyTabToUi();
     updateStatusBar();
     updateTitle();
+    if (typeof state.maximized === 'boolean') updateWinState(state.maximized);
     var sm = modalLayer.querySelector('.modal.settings');
     if (sm) {
       var active = sm.querySelector('.settings-nav-item.active');
@@ -448,6 +449,7 @@
         tab.encoding = res.encoding; tab.savedEncoding = res.encoding;
         tab.lineEnding = res.lineEnding; tab.savedLineEnding = res.lineEnding;
         tab.mtime = res.mtime; tab.dirty = false; tab.external = null; tab.loaded = true;
+        tab.ignoreMtime = 0; tab.ignoreMissing = false;
         if (tab.id === state.activeId) updateActiveTabDirty();
         tab.big = false; tab.hex = null;
         tab.bigText = false; tab.tx = null;
@@ -518,6 +520,7 @@
         tab.name = basename(res.path);
         tab.mtime = res.mtime;
         tab.external = null;
+        tab.ignoreMtime = 0; tab.ignoreMissing = false;
         addRecent(res.path);
         readFileForTab(tab);
         showToast(tr('已保存'));
@@ -548,6 +551,7 @@
         if (res.path !== tab.path) { tab.path = res.path; tab.name = basename(res.path); addRecent(res.path); }
         tab.mtime = res.mtime;
         tab.external = null;
+        tab.ignoreMtime = 0; tab.ignoreMissing = false;
         if (h.bufLines) {
           for (var k2 in h.edits) {
             var ln = parseInt(k2, 10);
@@ -610,6 +614,7 @@
         tab.savedLineEnding = tab.lineEnding;
         tab.mtime = res.mtime;
         tab.external = null;
+        tab.ignoreMtime = 0; tab.ignoreMissing = false;
         recomputeDirty(tab);
         addRecent(res.path);
         // Content changed while the save was in flight (or a second save was dropped): save again.
@@ -685,7 +690,8 @@
       else {
         renderTabs();
         applyTabToUi();
-        if (state.settings.exitWhenLastTabClosed) { closeWindowNow(); }
+        if (state.settings.exitWhenLastTabClosed) closeWindowNow();
+        else newUntitledTab(true); // keep one blank tab as described by the setting
       }
     } else renderTabs();
     scheduleSessionSave();
@@ -1233,7 +1239,7 @@
   // ---- paged hex editing (same-size byte overwrite) ----
   function hexClearMatches(h) {
     if (h.matches || h.matchMap) {
-      h.matches = null; h.matchMap = null; h.matchIdx = -1; h.findKey = '';
+      h.matches = null; h.matchMap = null; h.matchIdx = -1; h.findKey = ''; h.findCapped = false;
       try { findCountEl.textContent = ''; } catch (e) {}
     }
   }
@@ -1457,6 +1463,7 @@
   // Re-check the matches on edited lines and add the matches the edits introduced, so
   // counts and highlights stay correct after Replace.
   function hexAdjustMatches(h, matches, query, matchCase, wholeWord) {
+    var capped = !!matches.capped;
     var hasEdits = false;
     for (var k in h.edits) { hasEdits = true; break; }
     if (!hasEdits) return matches;
@@ -1477,8 +1484,9 @@
       var arr = byLine[keys[i]];
       arr.sort(function (a, b) { return a[0] - b[0]; });
       for (var j = 0; j < arr.length; j++) out.push([keys[i], arr[j][0], arr[j][1]]);
-      if (out.length >= 50000) break;
+      if (out.length >= 50000) { capped = true; break; }
     }
+    out.capped = capped;
     return out;
   }
 
@@ -1548,7 +1556,11 @@
       var start = next;
       var cnt = Math.min(lastLine - next + 1, 1024);
       request('readHex', { path: tab.path, startLine: start, count: cnt }, function (res) {
-        if (tab.hex !== h || res.type !== 'hexData' || !res.lines) return;
+        if (tab.hex !== h) return;
+        if (res.type !== 'hexData' || !res.lines || !res.lines.length) {
+          showToast(res.error || tr('文件打开错误'), 'err');
+          return;
+        }
         for (var k = 0; k < res.lines.length; k++) {
           var ln2 = start + k;
           var e2 = h.edits[ln2];
@@ -1605,6 +1617,7 @@
       if (res.type !== 'hexMatches') { cb(null); return; }
       h.findKey = fkey;
       h.matches = hexAdjustMatches(h, res.matches || [], q, optMatchCase.checked, optWholeWord.checked);
+      h.findCapped = !!res.capped || !!h.matches.capped;
       h.matchMap = Object.create(null);
       for (var i = 0; i < h.matches.length; i++) {
         var ln = h.matches[i][0];
@@ -1689,6 +1702,10 @@
     }
     hexWithMatches(tab, function (matches) {
       if (!matches || !matches.length) return;
+      if (h.findCapped || matches.capped) {
+        showToast(tr('匹配项超过 50000 个，请缩小查找范围后再全部替换'), 'err');
+        return;
+      }
       // Group the matches per line, skipping ones that overlap an earlier match.
       var plan = [];
       var lastLine = -1, lastEnd = -1;
@@ -2035,7 +2052,7 @@
       size: res.size || 0, rows: res.rows || 0, lines: res.lines || 1, enc: res.encoding || 'utf-8',
       lh: 0, scale: 1, bufStart: -1, bufLines: null, pending: null, wantFirst: 0, wantLast: 0,
       first: -1, last: -1, topPx: null, selRow: 0, selMeta: null, jumpTop: null,
-      matches: null, matchMap: null, matchIdx: -1, findKey: '', findPendingKey: ''
+      matches: null, matchMap: null, matchIdx: -1, findKey: '', findPendingKey: '', findSeq: 0
     };
   }
 
@@ -2252,7 +2269,6 @@
     return !!(tab && tab.bigText && tab.tx);
   }
 
-  var bigTextFindSeq = 0;
   function bigTextFind(dir) {
     var tab = activeTab();
     var tx = tab && tab.tx;
@@ -2261,6 +2277,7 @@
     var q = findInput.value;
     if (!q) {
       findCountEl.textContent = '';
+      tx.findSeq++;
       tx.matches = null; tx.matchMap = null; tx.matchIdx = -1; tx.findKey = ''; tx.findPendingKey = '';
       renderBigTextWindow(tab, true);
       return;
@@ -2275,12 +2292,12 @@
     if (tx.findKey !== fkey) tx.matchIdx = -1;
     if (tx.findPendingKey === fkey) return; // a scan for this query is already running
     tx.findPendingKey = fkey;
-    var seq = ++bigTextFindSeq;
+    var seq = ++tx.findSeq;
     request('findText', { path: tab.path, encoding: tx.enc, query: q, matchCase: optMatchCase.checked, wholeWord: optWholeWord.checked }, function (res) {
-      if (seq !== bigTextFindSeq || tab.tx !== tx || tab.id !== state.activeId) return;
+      if (seq !== tx.findSeq || tab.tx !== tx) return;
       if (tx.findPendingKey === fkey) tx.findPendingKey = '';
       if (res.type !== 'textMatches') {
-        if (res.type === 'textError') showToast(res.error || tr('未找到'), 'err');
+        if (res.type === 'textError' && tab.id === state.activeId) showToast(res.error || tr('未找到'), 'err');
         return;
       }
       tx.findKey = fkey;
@@ -2299,10 +2316,10 @@
       }
       if (!tx.matches.length) {
         tx.matchIdx = -1;
-        findCountEl.textContent = tr('未找到');
-        renderBigTextWindow(tab, true);
+        if (tab.id === state.activeId) { findCountEl.textContent = tr('未找到'); renderBigTextWindow(tab, true); }
         return;
       }
+      if (tab.id !== state.activeId) { tx.matchIdx = -1; return; }
       bigTextCycle(tab, tx, dir);
     });
   }
@@ -2996,9 +3013,11 @@
         var src = img.getAttribute('data-local-src');
         img.removeAttribute('data-local-src');
         if (!src) return;
-        var key = (tab.path || '') + '|' + src;
+        var srcPath = src;
+        try { srcPath = decodeURIComponent(src); } catch (e) {}
+        var key = (tab.path || '') + '|' + srcPath;
         if (state.imageCache[key]) { img.src = state.imageCache[key]; return; }
-        request('readImage', { path: src, basePath: tab.path || '' }, function (res) {
+        request('readImage', { path: srcPath, basePath: tab.path || '' }, function (res) {
           if (res.dataUrl) {
             state.imageCache[key] = res.dataUrl;
             img.src = res.dataUrl;
@@ -3019,8 +3038,13 @@
   }
 
   function htmlBaseUrl(path) {
-    var p = String(path || '').replace(/\\/g, '/');
-    return HTML_PREVIEW_ORIGIN + '/p/' + encodeURI(p);
+    // Encode each path segment so '#', '?', '%' etc. in file/folder names stay part of
+    // the path instead of turning into a URL fragment/query or a stray escape.
+    var encoded = String(path || '').replace(/\\/g, '/').split('/').map(function (seg, i) {
+      if (i === 0 && /^[A-Za-z]:$/.test(seg)) return seg;
+      return encodeURIComponent(seg);
+    }).join('/');
+    return HTML_PREVIEW_ORIGIN + '/p/' + encoded;
   }
 
   function injectBaseTag(html, baseUrl) {
@@ -3092,7 +3116,10 @@
           if (t && t.kind === 'html') { state.headings = extractHtmlHeadings(t.text); buildOutline(); }
         }, 150);
       });
-      ta.addEventListener('scroll', function () { syncHlScroll(ta, srcLayer); });
+      ta.addEventListener('scroll', function () {
+        syncHlScroll(ta, srcLayer);
+        if (ta.value.length > HL_FULL_MAX) scheduleSrc();
+      });
       ta.addEventListener('compositionstart', function () { ta.classList.add('composing'); srcLayer.style.visibility = 'hidden'; });
       ta.addEventListener('compositionend', function () { ta.classList.remove('composing'); scheduleSrc(); });
       srcWrap.appendChild(srcLayer);
@@ -3322,22 +3349,31 @@
     if (/^(https?:|mailto:)/i.test(href)) { host({ cmd: 'openExternal', url: href }); return; }
     var clean = href.split('#')[0];
     if (/\.(md|markdown|mdown|mkd|mdwn)$/i.test(clean)) { openRelative(clean); }
-    else host({ cmd: 'openLocalPath', path: clean, basePath: tab.path || '' });
+    else {
+      try { clean = decodeURIComponent(clean); } catch (e) {}
+      host({ cmd: 'openLocalPath', path: clean, basePath: tab.path || '' });
+    }
   });
 
   function openRelative(rel) {
     var tab = activeTab();
     if (!tab || !tab.path) { showToast(tr('无法解析相对链接')); return; }
+    var cleanRel = rel;
+    try { cleanRel = decodeURIComponent(rel); } catch (e) {}
     var base = tab.path.replace(/[\\/][^\\/]*$/, '');
-    var parts = (base + '\\' + rel.replace(/\//g, '\\')).split('\\');
+    var unc = /^\\\\/.test(base);
+    var rootDepth = unc ? 2 : 1; // keep "server\share" for UNC and "C:" for drive paths
+    var rest = unc ? base.replace(/^\\\\/, '') : base;
+    var parts = (rest + '\\' + cleanRel.replace(/\//g, '\\')).split('\\');
     var out = [];
     for (var i = 0; i < parts.length; i++) {
       var p = parts[i];
-      if (p === '.' || p === '') { if (i === 0 && p === '') out.push(''); continue; }
-      if (p === '..') { if (out.length > 1) out.pop(); continue; }
+      if (p === '.' || p === '') continue;
+      if (p === '..') { if (out.length > rootDepth) out.pop(); continue; }
       out.push(p);
     }
-    openPaths([out.join('\\')]);
+    if (!out.length) return;
+    openPaths([(unc ? '\\\\' : '') + out.join('\\')]);
   }
 
   // --- source editor (F3 split) ---
@@ -3476,7 +3512,7 @@
     findBarEl.classList.remove('hidden');
     replaceRowEl.classList.toggle('hidden', !findState.replace);
     var toggle = $('findToggleReplace');
-    if (toggle) toggle.classList.toggle('hidden', !ta);
+    if (toggle) toggle.classList.toggle('hidden', !ta && !hexMode);
     optRegex.disabled = !ta;
     if (!ta) optRegex.checked = false;
     if (ta) {
@@ -3550,7 +3586,7 @@
     var q = findInput.value;
     if (!q) {
       findCountEl.textContent = '';
-      h.matches = null; h.matchMap = null; h.matchIdx = -1; h.findKey = ''; h.findAfter = null;
+      h.matches = null; h.matchMap = null; h.matchIdx = -1; h.findKey = ''; h.findAfter = null; h.findCapped = false;
       updateHexRowStates(tab);
       return;
     }
@@ -3593,6 +3629,7 @@
       }
       h.findKey = fkey;
       h.matches = hexAdjustMatches(h, res.matches || [], q, optMatchCase.checked, optWholeWord.checked);
+      h.findCapped = !!res.capped || !!h.matches.capped;
       h.matchMap = Object.create(null);
       for (var i = 0; i < h.matches.length; i++) {
         var ln = h.matches[i][0];
@@ -3663,12 +3700,14 @@
     var re;
     try { re = buildFindRegex(query, opts); } catch (e) { return { error: tr('无效的正则表达式！') }; }
     var out = [];
+    var truncated = false;
     var m;
     while ((m = re.exec(text)) !== null) {
       if (m[0].length === 0) { re.lastIndex++; continue; }
+      if (out.length >= 50000) { truncated = true; break; }
       out.push({ start: m.index, end: m.index + m[0].length, text: m[0] });
-      if (out.length > 50000) break;
     }
+    out.truncated = truncated;
     return out;
   }
 
@@ -3741,6 +3780,12 @@
     var matches = collectMatches(ta);
     if (matches.error) { findCountEl.textContent = matches.error; showToast(matches.error, 'err'); return; }
     if (!matches.length) { findCountEl.textContent = tr('未找到'); return; }
+    if (matches.truncated) {
+      var msg = tr('匹配项超过 50000 个，请缩小查找范围后再全部替换');
+      findCountEl.textContent = msg;
+      showToast(msg, 'err');
+      return;
+    }
     var text = ta.value, out = '', last = 0;
     for (var i = 0; i < matches.length; i++) {
       var m = matches[i];
@@ -3794,10 +3839,17 @@
       if (!/^\d+$/.test(traw)) { showToast(tr('只能输入数字！'), 'err'); return; }
       var tno = parseInt(traw, 10);
       if (tno < 1) { showToast(tr('只能输入数字！'), 'err'); return; }
-      if (tno > gtab.tx.rows) { showToast(tr('行号超出了总行数！'), 'err'); return; }
-      bigTextScrollToRow(gtab, tno - 1, true);
+      if (tno > gtab.tx.lines) { showToast(tr('行号超出了总行数！'), 'err'); return; }
+      var txg = gtab.tx, tabg = gtab.id;
       gotoBarEl.classList.add('hidden');
-      try { bigTextScroll.focus({ preventScroll: true }); } catch (e) {}
+      request('textLineRow', { path: gtab.path, encoding: txg.enc, line: tno }, function (res) {
+        var cur = activeTab();
+        if (!cur || cur.id !== tabg || cur.tx !== txg) return;
+        if (res.type === 'textLineRow' && typeof res.row === 'number') {
+          bigTextScrollToRow(cur, res.row, true);
+          try { bigTextScroll.focus({ preventScroll: true }); } catch (e) {}
+        } else if (res.type === 'textError') showToast(res.error || tr('文件打开错误'), 'err');
+      });
       return;
     }
     if (gtab && gtab.big && gtab.hex) {
@@ -4093,13 +4145,17 @@
     var h = tab && tab.hex;
     if (!h) return;
     if (hexBufferCovers(h, ln, ln)) {
-      host({ cmd: 'clipboardSet', text: h.bufLines[ln - h.bufStart] });
-      showToast(tr('已复制'));
-      return;
+      var text = hexLineText(h, ln);
+      if (text != null) {
+        host({ cmd: 'clipboardSet', text: text });
+        showToast(tr('已复制'));
+        return;
+      }
     }
     request('readHex', { path: tab.path, startLine: ln, count: 1 }, function (res) {
       if (res.type === 'hexData' && res.lines && res.lines.length) {
-        host({ cmd: 'clipboardSet', text: res.lines[0] });
+        var text2 = h.edits[ln] != null ? h.edits[ln] : res.lines[0];
+        host({ cmd: 'clipboardSet', text: text2 });
         showToast(tr('已复制'));
       }
     });
@@ -4150,12 +4206,23 @@
   });
 
   // ================= status bar popups =================
+  function confirmDiscardChanges(tab, action) {
+    if (!tab || !tab.dirty) { action(); return; }
+    showDialog({
+      title: tr('放弃未保存的更改？'),
+      body: trf('“{0}”有未保存的更改，继续将丢失这些更改。', tab.name),
+      buttons: [
+        { label: tr('放弃更改并继续'), primary: true, onClick: action },
+        { label: tr('取消'), onClick: function () {} }
+      ]
+    });
+  }
   function showEncodingMenu(x, y) {
     var tab = activeTab();
     if (!tab) return;
     var items = [{ head: tr('重新打开并解码为') }, { label: tr('自动猜测编码'), action: function () { reopenWithEncoding(tab, 'auto'); } }];
     ENCODINGS.forEach(function (e) { items.push({ label: e.label, action: function () { reopenWithEncoding(tab, e.id); } }); });
-    if (tab.kind !== 'binary') {
+    if (tab.kind !== 'binary' && !tab.bigText) {
       items.push({ sep: true }, { head: tr('以此编码保存') });
       ENCODINGS.forEach(function (e) {
         items.push({ label: e.label, action: function () { tab.encoding = e.id; recomputeDirty(tab); saveTab(tab); refreshActiveChrome(); } });
@@ -4165,8 +4232,10 @@
   }
   function reopenWithEncoding(tab, encId) {
     if (!tab.path) { showToast(tr('未保存的标签无法重新解码')); return; }
-    readFileForTab(tab, encId);
-    showToast(tr('已用新编码重新打开'));
+    confirmDiscardChanges(tab, function () {
+      readFileForTab(tab, encId);
+      showToast(tr('已用新编码重新打开'));
+    });
   }
   function showEolMenu(x, y) {
     var tab = activeTab();
@@ -4211,6 +4280,15 @@
       body: trf('对 "{0}" 所做的所有更改（包括文本、行尾和编码）都将被还原！', tab.name),
       buttons: [
         { label: tr('是'), primary: true, onClick: function () {
+            if (tab.big && tab.hex) {
+              var hx = tab.hex;
+              hx.edits = Object.create(null);
+              hx.undo = []; hx.redo = [];
+              hx.sel = null; hx.caret = null; hx.selLine = 0; hx.findAfter = null;
+              hx.pending = null; hx.bufStart = -1; hx.bufLines = null;
+              hx.first = -1; hx.last = -1; hx.topPx = null;
+              hexClearMatches(hx);
+            }
             tab.text = tab.savedText;
             tab.encoding = tab.savedEncoding;
             tab.lineEnding = tab.savedLineEnding;
@@ -4228,8 +4306,13 @@
     var tab = activeTab();
     if (!tab) return;
     showMenu(ctxMenuEl, [
-      { label: tr('从磁盘重新加载'), action: function () { readFileForTab(tab); } },
-      { label: tr('忽略'), action: function () { tab.external = null; updateStatusBar(); } }
+      { label: tr('从磁盘重新加载'), action: function () { confirmDiscardChanges(tab, function () { readFileForTab(tab); }); } },
+      { label: tr('忽略'), action: function () {
+          if (tab.external === 'changed') tab.ignoreMtime = tab._diskMtime || 0;
+          else if (tab.external === 'missing') tab.ignoreMissing = true;
+          tab.external = null;
+          updateStatusBar();
+        } }
     ], x, y);
   }
   stEncoding.addEventListener('click', function (ev) { showEncodingMenu(ev.clientX, ev.clientY); });
@@ -4370,7 +4453,7 @@
     ok.addEventListener('click', function () {
       var newName = input.value.trim();
       if (!newName || newName === tab.name) { closeModal(); return; }
-      if (/[<>:"/\\|?*]/.test(newName)) { showToast(tr('文件名不能包含无效字符'), 'err'); return; }
+      if (/[<>:"/\\|?*]/.test(newName) || newName === '.' || newName === '..' || /[. ]$/.test(newName)) { showToast(tr('文件名不能包含无效字符'), 'err'); return; }
       closeModal();
       request('rename', { path: tab.path, newName: newName }, function (res) {
         if (res.type === 'renamed') {
@@ -4999,11 +5082,13 @@
       request('stat', { path: tab.path }, function (res) {
         tab._statBusy = false;
         if (res.type !== 'stat') return;
+        tab._diskMtime = res.mtime || 0;
         if (!res.exists) {
-          if (tab.external !== 'missing') { tab.external = 'missing'; if (tab.id === state.activeId) updateStatusBar(); }
+          if (!tab.ignoreMissing && tab.external !== 'missing') { tab.external = 'missing'; if (tab.id === state.activeId) updateStatusBar(); }
           return;
         }
-        if (tab.mtime && res.mtime && res.mtime !== tab.mtime) {
+        tab.ignoreMissing = false;
+        if (tab.mtime && res.mtime && res.mtime !== tab.mtime && res.mtime !== tab.ignoreMtime) {
           if (tab.external !== 'changed') { tab.external = 'changed'; if (tab.id === state.activeId) updateStatusBar(); }
         } else if (tab.external) {
           tab.external = null;
