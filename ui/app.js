@@ -1468,11 +1468,19 @@
   // ---- selection copy ----
   var HEX_COPY_MAX_BYTES = 4 * 1024 * 1024;
 
+  // Maps a character column in a hex row to the byte and nibble under it. In each
+  // 5-character group ("xxxx ") columns 0/1 are the two nibbles of the first byte, 2/3
+  // are the two nibbles of the second byte and 4 is the gap after it.
+  function hexColHit(col, bytes) {
+    if (col < 0) return { byte: 0, nibble: 0 };
+    var rem = col % 5;
+    var b = Math.floor(col / 5) * 2 + (rem >= 2 ? 1 : 0);
+    if (b > bytes - 1) return { byte: Math.max(0, bytes - 1), nibble: 1 };
+    return { byte: b, nibble: (rem === 1 || rem === 3 || rem === 4) ? 1 : 0 };
+  }
+
   function hexByteFromCol(col, bytes) {
-    if (col < 0) col = 0;
-    var b = Math.floor(col / 5) * 2 + ((col % 5) >= 2 ? 1 : 0);
-    if (b > bytes - 1) b = bytes - 1;
-    return Math.max(0, b);
+    return hexColHit(col, bytes).byte;
   }
 
   // Formats the selected byte range as hex text: each source line's selected characters
@@ -1855,11 +1863,8 @@
     line = Math.max(0, Math.min(h.lines - 1, line));
     var bytes = Math.max(1, hexLineBytes(h, line));
     var col = Math.floor((clientX - rect.left + hexScroll.scrollLeft - HEX_ROW_PAD_L) / (h.charW || 8));
-    if (col < 0) col = 0;
-    var byte = Math.floor(col / 5) * 2 + ((col % 5) >= 2 ? 1 : 0);
-    if (byte > bytes - 1) byte = bytes - 1;
-    if (byte < 0) byte = 0;
-    return { line: line, byte: byte };
+    var hit = hexColHit(col, bytes);
+    return { line: line, byte: hit.byte, nibble: hit.nibble };
   }
 
   // Active drag-selection (mouse button held): { tab, h, anchor, moved, timer, lastX, lastY }.
@@ -1875,11 +1880,24 @@
     var h = d.h;
     var pos = hexPosFromPoint(h, clientX, clientY, true);
     var cur = h.sel ? h.sel.f : d.anchor;
-    if (cur.line === pos.line && cur.byte === pos.byte) return;
+    if (cur.line === pos.line && cur.byte === pos.byte) {
+      // The selection is byte-granular, but the caret still follows the nibble under
+      // the pointer (so dragging onto the trailing nibble of a byte visibly lands there).
+      if (h.caret && h.caret.line === pos.line && h.caret.byte === pos.byte && h.caret.nibble === pos.nibble) return;
+      d.moved = true;
+      hexLastClick = null;
+      h.caret = { line: pos.line, byte: pos.byte, nibble: pos.nibble };
+      h.selLine = pos.line;
+      h.first = -1; h.last = -1; h.topPx = null;
+      renderHexWindow(d.tab, true);
+      updateCurrentLine();
+      updateStatusBar();
+      return;
+    }
     h.sel = { a: { line: d.anchor.line, byte: d.anchor.byte }, f: { line: pos.line, byte: pos.byte } };
     d.moved = true;
     hexLastClick = null;
-    h.caret = { line: pos.line, byte: pos.byte, nibble: 0 };
+    h.caret = { line: pos.line, byte: pos.byte, nibble: pos.nibble };
     h.selLine = pos.line;
     h.first = -1; h.last = -1; h.topPx = null;
     renderHexWindow(d.tab, true);
@@ -1917,10 +1935,8 @@
     var bytes = Math.max(1, hexLineBytes(h, ln));
     var rect = row.getBoundingClientRect();
     var col = Math.floor((ev.clientX - rect.left - HEX_ROW_PAD_L) / (h.charW || 8));
-    if (col < 0) col = 0;
-    var byte = Math.floor(col / 5) * 2 + ((col % 5) >= 2 ? 1 : 0);
-    if (byte > bytes - 1) byte = bytes - 1;
-    if (byte < 0) byte = 0;
+    var hit = hexColHit(col, bytes);
+    var byte = hit.byte, nibble = hit.nibble;
     // Double-click selects the single byte under the pointer (handled here because the
     // re-render below prevents the browser from delivering click / dblclick events).
     var now = Date.now();
@@ -1930,7 +1946,7 @@
       if (hexDrag && hexDrag.timer) clearInterval(hexDrag.timer);
       hexDrag = null;
       h.sel = { a: { line: ln, byte: byte }, f: { line: ln, byte: byte } };
-      h.caret = { line: ln, byte: byte, nibble: 0 };
+      h.caret = { line: ln, byte: byte, nibble: nibble };
       h.selLine = ln;
       h.first = -1; h.last = -1; h.topPx = null;
       renderHexWindow(tab, true);
@@ -1943,7 +1959,7 @@
     if (ev.shiftKey && (h.sel || h.caret)) {
       var a = h.sel ? h.sel.a : { line: h.caret.line, byte: h.caret.byte };
       h.sel = { a: { line: a.line, byte: a.byte }, f: { line: ln, byte: byte } };
-      h.caret = { line: ln, byte: byte, nibble: 0 };
+      h.caret = { line: ln, byte: byte, nibble: nibble };
       h.selLine = ln;
       h.first = -1; h.last = -1; h.topPx = null;
       renderHexWindow(tab, true);
@@ -1954,7 +1970,7 @@
     }
     h.sel = null;
     h.selLine = ln;
-    h.caret = { line: ln, byte: byte, nibble: 0 };
+    h.caret = { line: ln, byte: byte, nibble: nibble };
     h.first = -1; h.last = -1; h.topPx = null;
     renderHexWindow(tab, true);
     updateCurrentLine();
@@ -1981,7 +1997,7 @@
     if (isNaN(ln) || hexLineText(h, ln) == null) return;
     var pos = hexPosFromPoint(h, ev.clientX, ev.clientY, false);
     h.sel = { a: { line: pos.line, byte: pos.byte }, f: { line: pos.line, byte: pos.byte } };
-    h.caret = { line: pos.line, byte: pos.byte, nibble: 0 };
+    h.caret = { line: pos.line, byte: pos.byte, nibble: pos.nibble };
     h.selLine = pos.line;
     h.first = -1; h.last = -1; h.topPx = null;
     renderHexWindow(tab, true);
@@ -4707,8 +4723,8 @@
   }
 
   // ================= session snapshot =================
-  var saveSession = function () {
-    if (!state.settings.rememberFiles) return;
+  function sessionSnapshot() {
+    if (!state.settings.rememberFiles) return null;
     try {
       var data = {
         active: state.tabs.findIndex(function (t) { return t.id === state.activeId; }),
@@ -4721,8 +4737,12 @@
           return o;
         })
       };
-      storeSet('rnotepad.session.v1', JSON.stringify(data));
-    } catch (e) {}
+      return JSON.stringify(data);
+    } catch (e) { return null; }
+  }
+  var saveSession = function () {
+    var s = sessionSnapshot();
+    if (s != null) storeSet('rnotepad.session.v1', s);
   };
   var scheduleSessionSave = debounce(function () { saveSession(); }, 500);
 
@@ -4760,10 +4780,11 @@
   }
 
   // ================= app close =================
-  // Flush the session snapshot before exiting (its debounced save may still be pending).
+  // Hand the latest session snapshot to Rust with the close command so exiting needs only
+  // one IPC round trip and one store write (the debounced save may still be pending).
   function closeWindowNow() {
-    try { saveSession(); } catch (e) {}
-    host({ cmd: 'closeWindow' });
+    var s = sessionSnapshot();
+    host({ cmd: 'closeWindow', session: s });
   }
   window.__confirmClose = function () {
     var dirtyTabs = state.tabs.filter(function (t) { return t.dirty; });

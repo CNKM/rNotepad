@@ -529,19 +529,51 @@ fn geometry_on_screen(event_loop: &EventLoop<UserEvent>, x: i32, y: i32, w: u32,
     false
 }
 
-fn save_window_state(
+fn window_state_json(
+    geom: &Rc<RefCell<(i32, i32, u32, u32)>>,
+    window: &Window,
+) -> Option<String> {
+    let g = *geom.borrow();
+    if g.2 < 100 || g.3 < 100 {
+        return None;
+    }
+    Some(json!({"x": g.0, "y": g.1, "w": g.2, "h": g.3, "max": win_is_maximized(window)}).to_string())
+}
+
+const SESSION_KEY: &str = "rnotepad.session.v1";
+
+/// Writes the window geometry and session snapshot in one store update (one disk write).
+fn save_close_state(
+    store: &Rc<RefCell<serde_json::Map<String, Value>>>,
+    win_state: Option<String>,
+    session: Option<String>,
+) {
+    if win_state.is_none() && session.is_none() {
+        return;
+    }
+    store_update(store, |map| {
+        if let Some(v) = win_state {
+            map.insert(WIN_STATE_KEY.to_string(), Value::String(v));
+        }
+        if let Some(s) = session {
+            map.insert(SESSION_KEY.to_string(), Value::String(s));
+        }
+    });
+}
+
+/// Hides the window first so closing feels immediate even if the store write is slow,
+/// then persists geometry + session in one write and exits without waiting for WebView2
+/// teardown.
+fn finish_close(
     store: &Rc<RefCell<serde_json::Map<String, Value>>>,
     geom: &Rc<RefCell<(i32, i32, u32, u32)>>,
     window: &Window,
-) {
-    let g = *geom.borrow();
-    if g.2 < 100 || g.3 < 100 {
-        return;
-    }
-    let val = json!({"x": g.0, "y": g.1, "w": g.2, "h": g.3, "max": win_is_maximized(window)});
-    store_update(store, |map| {
-        map.insert(WIN_STATE_KEY.to_string(), Value::String(val.to_string()));
-    });
+    session: Option<String>,
+) -> ! {
+    let win_state = window_state_json(geom, window);
+    window.set_visible(false);
+    save_close_state(store, win_state, session);
+    std::process::exit(0);
 }
 
 fn mime_for(path: &Path) -> &'static str {
@@ -3777,8 +3809,8 @@ fn main() -> wry::Result<()> {
                     }
                 }
                 "closeWindow" => {
-                    save_window_state(&ipc_store, &ipc_geom, &ipc_window);
-                    std::process::exit(0);
+                    let session = payload.get("session").and_then(|x| x.as_str()).map(String::from);
+                    finish_close(&ipc_store, &ipc_geom, &ipc_window, session);
                 }
                 "title" => {
                     let title = payload.get("text").and_then(|x| x.as_str()).unwrap_or("rNotepad");
@@ -3844,8 +3876,7 @@ fn main() -> wry::Result<()> {
                         let _ = webview.evaluate_script("window.__confirmClose && window.__confirmClose();");
                     }
                 } else {
-                    save_window_state(&geom_store, &resize_geom, &resize_window);
-                    *control_flow = ControlFlow::Exit;
+                    finish_close(&geom_store, &resize_geom, &resize_window, None);
                 }
             }
             Event::WindowEvent {
