@@ -3210,6 +3210,9 @@ mod updater {
     const DOWNLOAD_PREFIX: &str = "https://github.com/CNKM/rNotepad/releases/download/";
     const TEST_API_ENV: &str = "RNOTEPAD_UPDATE_API_URL";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Bypass the system proxy: shared proxy exit IPs often hit GitHub's unauthenticated
+    // API rate limit (HTTP 403), while a direct connection uses this machine's own quota.
+    const INTERNET_OPEN_TYPE_DIRECT: u32 = 1;
 
     static CHECKING: AtomicBool = AtomicBool::new(false);
     static DOWNLOADING: AtomicBool = AtomicBool::new(false);
@@ -3281,7 +3284,7 @@ mod updater {
 
     fn open_http(url: &str, headers: &str) -> Result<HttpStream, UpdateError> {
         let agent = wide(&format!("rNotepad/{}", env!("CARGO_PKG_VERSION")));
-        let h_session = unsafe { InternetOpenW(agent.as_ptr(), 0, ptr::null(), ptr::null(), 0) };
+        let h_session = unsafe { InternetOpenW(agent.as_ptr(), INTERNET_OPEN_TYPE_DIRECT, ptr::null(), ptr::null(), 0) };
         if h_session.is_null() {
             return Err(UpdateError::new("network", format!("WinINet {}", last_err())));
         }
