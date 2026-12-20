@@ -478,6 +478,147 @@ fn win_is_maximized(window: &Window) -> bool {
     window.is_maximized()
 }
 
+/// State saved while the window is in our custom borderless fullscreen.
+/// Fullscreen covers the whole monitor as a topmost window (taskbar stays behind)
+/// without going through tao's fullscreen style rewrite, which dropped the DWM
+/// blur accent on the subsequent maximize transition.
+#[derive(Clone, Copy)]
+struct FullscreenSaved {
+    was_maximized: bool,
+    was_on_top: bool,
+    normal: (i32, i32, u32, u32),
+}
+
+fn current_monitor_rect(window: &Window) -> Option<(i32, i32, u32, u32)> {
+    let m = window.current_monitor()?;
+    let p: PhysicalPosition<i32> = m.position();
+    let s: PhysicalSize<u32> = m.size();
+    if s.width < 100 || s.height < 100 {
+        return None;
+    }
+    Some((p.x, p.y, s.width, s.height))
+}
+
+#[cfg(windows)]
+fn set_window_topmost_rect(
+    window: &Window,
+    rect: Option<(i32, i32, u32, u32)>,
+    topmost: bool,
+    activate: bool,
+) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    };
+    let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+    let after = Some(if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST });
+    let (x, y, w, h, mut flags) = match rect {
+        Some((x, y, w, h)) => (x, y, w as i32, h as i32, SWP_SHOWWINDOW),
+        None => (0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW),
+    };
+    if !activate {
+        flags |= SWP_NOACTIVATE;
+    }
+    unsafe {
+        let _ = SetWindowPos(hwnd, after, x, y, w, h, flags);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_topmost_rect(
+    window: &Window,
+    rect: Option<(i32, i32, u32, u32)>,
+    topmost: bool,
+    _activate: bool,
+) {
+    if let Some((x, y, w, h)) = rect {
+        window.set_inner_size(PhysicalSize::new(w, h));
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+    window.set_always_on_top(topmost);
+}
+
+fn enter_fullscreen(
+    window: &Window,
+    geom: &Rc<RefCell<(i32, i32, u32, u32)>>,
+    saved_slot: &Rc<RefCell<Option<FullscreenSaved>>>,
+    was_on_top: bool,
+) -> bool {
+    if saved_slot.borrow().is_some() {
+        return false;
+    }
+    let Some(rect) = current_monitor_rect(window) else {
+        return false;
+    };
+    let was_maximized = win_is_maximized(window);
+    let mut normal = if was_maximized {
+        *geom.borrow()
+    } else {
+        current_normal_geometry(window).unwrap_or(*geom.borrow())
+    };
+    if was_maximized {
+        window.set_maximized(false);
+        if let Some(fitted) = restore_normal_geometry(window, normal) {
+            normal = fitted;
+        } else if let Some(cur) = current_normal_geometry(window) {
+            normal = cur;
+        }
+    }
+    *geom.borrow_mut() = normal;
+    *saved_slot.borrow_mut() = Some(FullscreenSaved {
+        was_maximized,
+        was_on_top,
+        normal,
+    });
+    set_window_topmost_rect(window, Some(rect), true, true);
+    window.set_focus();
+    true
+}
+
+fn exit_fullscreen(
+    window: &Window,
+    geom: &Rc<RefCell<(i32, i32, u32, u32)>>,
+    saved_slot: &Rc<RefCell<Option<FullscreenSaved>>>,
+    target_maximized: bool,
+) -> bool {
+    let Some(saved) = saved_slot.borrow_mut().take() else {
+        return false;
+    };
+    if let Some(fitted) = restore_normal_geometry(window, saved.normal) {
+        *geom.borrow_mut() = fitted;
+    }
+    set_window_topmost_rect(window, None, saved.was_on_top, false);
+    if target_maximized {
+        window.set_maximized(true);
+    }
+    true
+}
+
+fn reported_maximized(window: &Window, saved_slot: &Rc<RefCell<Option<FullscreenSaved>>>) -> bool {
+    if let Some(saved) = *saved_slot.borrow() {
+        saved.was_maximized
+    } else {
+        win_is_maximized(window)
+    }
+}
+
+fn send_win_state(
+    slot: &Rc<RefCell<Option<WebView>>>,
+    window: &Window,
+    saved_slot: &Rc<RefCell<Option<FullscreenSaved>>>,
+    req_id: Option<&Value>,
+) {
+    let mut msg = json!({
+        "type": "winState",
+        "maximized": reported_maximized(window, saved_slot),
+        "fullscreen": saved_slot.borrow().is_some()
+    });
+    if let Some(id) = req_id {
+        msg["reqId"] = id.clone();
+    }
+    send_to_js(slot, &msg);
+}
+
 fn resize_direction_for(key: &str) -> Option<ResizeDirection> {
     match key {
         "n" => Some(ResizeDirection::North),
@@ -855,12 +996,17 @@ fn ensure_normal_window_fits(window: &Window) -> Option<(i32, i32, u32, u32)> {
 fn window_state_json(
     geom: &Rc<RefCell<(i32, i32, u32, u32)>>,
     window: &Window,
+    fullscreen: &Rc<RefCell<Option<FullscreenSaved>>>,
 ) -> Option<String> {
-    let g = *geom.borrow();
+    let (g, max) = if let Some(saved) = *fullscreen.borrow() {
+        (saved.normal, saved.was_maximized)
+    } else {
+        (*geom.borrow(), win_is_maximized(window))
+    };
     if g.2 < 100 || g.3 < 100 {
         return None;
     }
-    Some(json!({"x": g.0, "y": g.1, "w": g.2, "h": g.3, "max": win_is_maximized(window)}).to_string())
+    Some(json!({"x": g.0, "y": g.1, "w": g.2, "h": g.3, "max": max}).to_string())
 }
 
 const SESSION_KEY: &str = "rnotepad.session.v1";
@@ -891,9 +1037,10 @@ fn finish_close(
     store: &Rc<RefCell<serde_json::Map<String, Value>>>,
     geom: &Rc<RefCell<(i32, i32, u32, u32)>>,
     window: &Window,
+    fullscreen: &Rc<RefCell<Option<FullscreenSaved>>>,
     session: Option<String>,
 ) -> ! {
-    let win_state = window_state_json(geom, window);
+    let win_state = window_state_json(geom, window, fullscreen);
     window.set_visible(false);
     save_close_state(store, win_state, session);
     std::process::exit(0);
@@ -4413,6 +4560,7 @@ fn main() -> wry::Result<()> {
             *geom.borrow_mut() = (p.x, p.y, s.width, s.height);
         }
     }
+    let fullscreen_saved: Rc<RefCell<Option<FullscreenSaved>>> = Rc::new(RefCell::new(None));
 
     set_app_icon(&window);
     if always_on_top_setting(&store.borrow()) {
@@ -4440,6 +4588,7 @@ fn main() -> wry::Result<()> {
     let ipc_store = store.clone();
     let ipc_opacity = opacity_state.clone();
     let ipc_geom = geom.clone();
+    let ipc_fullscreen = fullscreen_saved.clone();
     let ipc_preview_roots: PreviewRoots = Arc::new(Mutex::new(Vec::new()));
     let proto_preview_roots = ipc_preview_roots.clone();
     // Files handed over by later launches before the page was ready to receive them.
@@ -4469,14 +4618,7 @@ fn main() -> wry::Result<()> {
                         &ipc_slot,
                         &json!({"type": "init", "paths": ipc_initial}),
                     );
-                    send_to_js(
-                        &ipc_slot,
-                        &json!({
-                            "type": "winState",
-                            "maximized": win_is_maximized(&ipc_window),
-                            "fullscreen": ipc_window.fullscreen().is_some()
-                        }),
-                    );
+                    send_win_state(&ipc_slot, &ipc_window, &ipc_fullscreen, None);
                     let pending: Vec<String> = ipc_pending.borrow_mut().drain(..).collect();
                     if !pending.is_empty() {
                         send_to_js(&ipc_slot, &json!({"type": "files", "paths": pending}));
@@ -4888,48 +5030,60 @@ fn main() -> wry::Result<()> {
                         let _ = std::process::Command::new(exe).arg("--new-window").spawn();
                     }
                 }
-                "toggleFullscreen" | "windowToggleMaximize" => {
-                    // The full-screen menu / F11 deliberately uses the normal maximize/restore
-                    // path. On Windows 10 a borderless-fullscreen transition followed by
-                    // maximize loses the DWM blur-behind accent, which made background windows
-                    // show through sharply like a nested window; direct maximize keeps it.
-                    if ipc_window.fullscreen().is_some() {
-                        ipc_window.set_fullscreen(None);
+                "toggleFullscreen" => {
+                    let on = payload.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let currently = ipc_fullscreen.borrow().is_some();
+                    if on && !currently {
+                        let was_on_top = always_on_top_setting(&ipc_store.borrow());
+                        enter_fullscreen(&ipc_window, &ipc_geom, &ipc_fullscreen, was_on_top);
+                    } else if !on && currently {
+                        let target_max = ipc_fullscreen
+                            .borrow()
+                            .map(|s| s.was_maximized)
+                            .unwrap_or(false);
+                        exit_fullscreen(&ipc_window, &ipc_geom, &ipc_fullscreen, target_max);
                     }
-                    // Win32 IsZoomed is reliable here; tao's is_maximized can lag behind transitions.
-                    let max = !win_is_maximized(&ipc_window);
-                    if max {
-                        // Explicitly remember the normal geometry right before maximizing;
-                        // restoring uses this exact rect instead of relying on tao/Windows.
-                        if let Some(g) = current_normal_geometry(&ipc_window) {
-                            *ipc_geom.borrow_mut() = g;
+                    let (ov, ot) = ipc_opacity.get();
+                    apply_opacity(&ipc_window, ov, ot);
+                    send_win_state(&ipc_slot, &ipc_window, &ipc_fullscreen, None);
+                }
+                "windowToggleMaximize" => {
+                    let saved_full = *ipc_fullscreen.borrow();
+                    if let Some(saved) = saved_full {
+                        // The window button mirrors the pre-fullscreen maximize state:
+                        // restore -> leave fullscreen to normal; maximize -> leave fullscreen
+                        // to maximized.
+                        let target_max = !saved.was_maximized;
+                        exit_fullscreen(&ipc_window, &ipc_geom, &ipc_fullscreen, target_max);
+                    } else {
+                        // Win32 IsZoomed is reliable here; tao's is_maximized can lag behind transitions.
+                        let max = !win_is_maximized(&ipc_window);
+                        if max {
+                            // Explicitly remember the normal geometry right before maximizing;
+                            // restoring uses this exact rect instead of relying on tao/Windows.
+                            if let Some(g) = current_normal_geometry(&ipc_window) {
+                                *ipc_geom.borrow_mut() = g;
+                            }
                         }
-                    }
-                    ipc_window.set_maximized(max);
-                    if !max {
-                        // Restore to the recorded pre-maximize rect, then clamp/fit it in
-                        // case the display or DPI changed since it was recorded. This also
-                        // prevents an oversized restored window from pushing its resize
-                        // borders off-screen.
-                        let g = *ipc_geom.borrow();
-                        if let Some(fitted) = restore_normal_geometry(&ipc_window, g) {
-                            *ipc_geom.borrow_mut() = fitted;
+                        ipc_window.set_maximized(max);
+                        if !max {
+                            // Restore to the recorded pre-maximize rect, then clamp/fit it in
+                            // case the display or DPI changed since it was recorded. This also
+                            // prevents an oversized restored window from pushing its resize
+                            // borders off-screen.
+                            let g = *ipc_geom.borrow();
+                            if let Some(fitted) = restore_normal_geometry(&ipc_window, g) {
+                                *ipc_geom.borrow_mut() = fitted;
+                            }
                         }
                     }
                     // tao's style rewrite re-adds the frame style; re-apply the blur accent.
                     let (ov2, ot2) = ipc_opacity.get();
                     apply_opacity(&ipc_window, ov2, ot2);
-                    send_to_js(
-                        &ipc_slot,
-                        &json!({
-                            "type": "winState",
-                            "maximized": win_is_maximized(&ipc_window),
-                            "fullscreen": ipc_window.fullscreen().is_some()
-                        }),
-                    );
+                    send_win_state(&ipc_slot, &ipc_window, &ipc_fullscreen, None);
                 }
                 "windowDrag" => {
-                    if ipc_window.fullscreen().is_none() {
+                    if ipc_fullscreen.borrow().is_none() {
                         let _ = ipc_window.drag_window();
                     }
                 }
@@ -4939,7 +5093,7 @@ fn main() -> wry::Result<()> {
                     // overlays thin edge handles and starts the OS resize loop from here.
                     let dir = payload.get("dir").and_then(|x| x.as_str()).unwrap_or("");
                     if let Some(d) = resize_direction_for(dir) {
-                        if !win_is_maximized(&ipc_window) && ipc_window.fullscreen().is_none() {
+                        if !win_is_maximized(&ipc_window) && ipc_fullscreen.borrow().is_none() {
                             let _ = ipc_window.drag_resize_window(d);
                         }
                     }
@@ -4948,15 +5102,7 @@ fn main() -> wry::Result<()> {
                     minimize_window(&ipc_window);
                 }
                 "winState" => {
-                    send_to_js(
-                        &ipc_slot,
-                        &json!({
-                            "type": "winState",
-                            "reqId": req_id,
-                            "maximized": win_is_maximized(&ipc_window),
-                            "fullscreen": ipc_window.fullscreen().is_some()
-                        }),
-                    );
+                    send_win_state(&ipc_slot, &ipc_window, &ipc_fullscreen, Some(&req_id));
                 }
                 "setOpacity" => {
                     let value = payload.get("value").and_then(|x| x.as_f64()).unwrap_or(1.0);
@@ -5048,7 +5194,11 @@ fn main() -> wry::Result<()> {
                 }
                 "alwaysOnTop" => {
                     let on = payload.get("value").and_then(|v| v.as_bool()).unwrap_or(false);
-                    ipc_window.set_always_on_top(on);
+                    if let Some(saved) = ipc_fullscreen.borrow_mut().as_mut() {
+                        saved.was_on_top = on;
+                    } else {
+                        ipc_window.set_always_on_top(on);
+                    }
                 }
                 "htmlRoot" => {
                     let dir = payload.get("dir").and_then(|x| x.as_str()).unwrap_or("");
@@ -5064,7 +5214,7 @@ fn main() -> wry::Result<()> {
                 }
                 "closeWindow" => {
                     let session = payload.get("session").and_then(|x| x.as_str()).map(String::from);
-                    finish_close(&ipc_store, &ipc_geom, &ipc_window, session);
+                    finish_close(&ipc_store, &ipc_geom, &ipc_window, &ipc_fullscreen, session);
                 }
                 "updateCheck" => {
                     updater::check_async(ipc_update_proxy.clone());
@@ -5078,15 +5228,7 @@ fn main() -> wry::Result<()> {
                 }
                 "updateApply" => {
                     let session = payload.get("session").and_then(|x| x.as_str()).map(String::from);
-                    let g = *ipc_geom.borrow();
-                    let win_state = if g.2 >= 100 && g.3 >= 100 {
-                        Some(json!({
-                            "x": g.0, "y": g.1, "w": g.2, "h": g.3,
-                            "max": win_is_maximized(&ipc_window)
-                        }).to_string())
-                    } else {
-                        None
-                    };
+                    let win_state = window_state_json(&ipc_geom, &ipc_window, &ipc_fullscreen);
                     updater::apply_async(ipc_update_proxy.clone(), win_state, session);
                 }
                 "title" => {
@@ -5121,12 +5263,16 @@ fn main() -> wry::Result<()> {
     let resize_window = window.clone();
     let resize_opacity = opacity_state.clone();
     let resize_geom = geom.clone();
+    let resize_fullscreen = fullscreen_saved.clone();
     let geom_store = store.clone();
     let ev_ready = js_ready.clone();
     let ev_pending = pending_open.clone();
     // (maximized, fullscreen) as last reported to the page. Only a state change needs the
     // accent re-applied and a winState message, not every step while dragging an edge.
-    let resize_state = Cell::new((win_is_maximized(&window), window.fullscreen().is_some()));
+    let resize_state = Cell::new((
+        reported_maximized(&window, &fullscreen_saved),
+        fullscreen_saved.borrow().is_some(),
+    ));
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -5158,17 +5304,17 @@ fn main() -> wry::Result<()> {
                         let _ = webview.evaluate_script("window.__confirmClose && window.__confirmClose();");
                     }
                 } else {
-                    finish_close(&geom_store, &resize_geom, &resize_window, None);
+                    finish_close(&geom_store, &resize_geom, &resize_window, &resize_fullscreen, None);
                 }
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
                 ..
             } => {
-                // tao rewrites the window style on maximize/restore/fullscreen changes,
-                // which re-adds frame bits — re-apply the accent as well.
-                let maxed = win_is_maximized(&resize_window);
-                let full = resize_window.fullscreen().is_some();
+                // tao rewrites the window style on maximize/restore changes, which
+                // re-adds frame bits — re-apply the accent as well.
+                let full = resize_fullscreen.borrow().is_some();
+                let maxed = reported_maximized(&resize_window, &resize_fullscreen);
                 let was_maxed = resize_state.get().0;
                 if resize_state.get() != (maxed, full) {
                     resize_state.set((maxed, full));
@@ -5192,8 +5338,8 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::Moved(_),
                 ..
             } => {
-                let maxed = win_is_maximized(&resize_window);
-                let full = resize_window.fullscreen().is_some();
+                let full = resize_fullscreen.borrow().is_some();
+                let maxed = reported_maximized(&resize_window, &resize_fullscreen);
                 if should_track_normal_geometry(
                     maxed,
                     full,

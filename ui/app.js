@@ -293,6 +293,10 @@ var FIND_MAX_MATCHES = 50000;
     if (typeof fullscreen === 'boolean') {
       state.fullscreen = fullscreen;
       document.body.classList.toggle('fullscreen', fullscreen);
+      if (!fullscreen && toastEl && !toastEl.classList.contains('hidden') && toastEl.textContent === tr('按 F11 退出全屏')) {
+        clearTimeout(toastTimer);
+        toastEl.classList.add('hidden');
+      }
     }
     var btn = $('winMax');
     if (btn) { btn.title = maximized ? tr('向下还原') : tr('最大化'); btn.innerHTML = maximized ? ICON_RESTORE : ICON_MAX; }
@@ -4230,7 +4234,7 @@ var FIND_MAX_MATCHES = 50000;
       { icon: ICON('replace'), label: tr('替换…'), kbd: 'Ctrl+H', disabled: !getFindTextarea() && !hexFindActive(), action: function () { openFindBar(true); } },
       { icon: ICON('arrow-right-to-line'), label: tr('转到行…'), kbd: 'Ctrl+G', disabled: !getFindTextarea() && !hexFindActive() && !bigTextFindActive(), action: openGotoBar },
       { sep: true },
-      { icon: ICON(state.maximized ? 'minimize' : 'maximize'), label: state.maximized ? tr('退出全屏') : tr('全屏'), kbd: 'F11', action: toggleFullscreen },
+      { icon: ICON(state.fullscreen ? 'minimize' : 'maximize'), label: state.fullscreen ? tr('退出全屏') : tr('全屏'), kbd: 'F11', action: toggleFullscreen },
       { icon: ICON('settings'), label: tr('设置'), action: function () { openSettings(); } },
       { sep: true },
       { icon: ICON('x'), label: tr('退出'), action: function () { window.__confirmClose(); } }
@@ -5228,13 +5232,14 @@ var FIND_MAX_MATCHES = 50000;
   }
 
   // ================= fullscreen =================
-  // Full screen menu / F11 intentionally uses the normal maximize/restore path: a
-  // borderless fullscreen transition followed by maximize loses the Windows 10 blur
-  // accent, making background windows show through sharply like a nested window.
+  // True borderless fullscreen covering the taskbar; Rust uses a topmost monitor-sized
+  // window instead of tao's fullscreen style rewrite so the DWM blur survives later
+  // maximize/restore transitions.
   function toggleFullscreen() {
-    var entering = !state.maximized;
-    host({ cmd: 'windowToggleMaximize' });
-    if (entering) showToast(tr('按 F11 退出全屏'));
+    state.fullscreen = !state.fullscreen;
+    document.body.classList.toggle('fullscreen', state.fullscreen);
+    host({ cmd: 'toggleFullscreen', on: state.fullscreen });
+    if (state.fullscreen) showToast(tr('按 F11 退出全屏'));
   }
 
   // ================= session snapshot =================
