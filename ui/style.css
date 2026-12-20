@@ -143,6 +143,19 @@ html, body {
 }
 body.maximized #app { border: none; }
 
+/* ---------- frameless resize handles ---------- */
+#resizeHandles { position: fixed; inset: 0; z-index: 100000; pointer-events: none; }
+#resizeHandles .rz { position: fixed; pointer-events: auto; background: transparent; }
+#resizeHandles .rz-n { top: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+#resizeHandles .rz-s { bottom: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+#resizeHandles .rz-w { left: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+#resizeHandles .rz-e { right: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+#resizeHandles .rz-nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+#resizeHandles .rz-ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+#resizeHandles .rz-sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+#resizeHandles .rz-se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+body.maximized #resizeHandles, body.fullscreen #resizeHandles { display: none; }
+
 /* ---------- top bar / tabs ---------- */
 #topbar {
   height: 40px;

@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
-use tao::window::{Fullscreen, Window, WindowBuilder};
+use tao::window::{Fullscreen, ResizeDirection, Window, WindowBuilder};
 #[cfg(windows)]
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
@@ -396,6 +396,20 @@ fn win_is_maximized(window: &Window) -> bool {
 #[cfg(not(windows))]
 fn win_is_maximized(window: &Window) -> bool {
     window.is_maximized()
+}
+
+fn resize_direction_for(key: &str) -> Option<ResizeDirection> {
+    match key {
+        "n" => Some(ResizeDirection::North),
+        "s" => Some(ResizeDirection::South),
+        "e" => Some(ResizeDirection::East),
+        "w" => Some(ResizeDirection::West),
+        "ne" => Some(ResizeDirection::NorthEast),
+        "nw" => Some(ResizeDirection::NorthWest),
+        "se" => Some(ResizeDirection::SouthEast),
+        "sw" => Some(ResizeDirection::SouthWest),
+        _ => None,
+    }
 }
 
 /// "Always on top" flag saved with the other settings.
@@ -4503,6 +4517,17 @@ fn main() -> wry::Result<()> {
                 "windowDrag" => {
                     let _ = ipc_window.drag_window();
                 }
+                "windowStartResize" => {
+                    // The WebView2 child covers the whole frameless window, so native
+                    // WM_NCHITTEST at the top-level border never sees the mouse. The page
+                    // overlays thin edge handles and starts the OS resize loop from here.
+                    let dir = payload.get("dir").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(d) = resize_direction_for(dir) {
+                        if !win_is_maximized(&ipc_window) && ipc_window.fullscreen().is_none() {
+                            let _ = ipc_window.drag_resize_window(d);
+                        }
+                    }
+                }
                 "windowMinimize" => {
                     minimize_window(&ipc_window);
                 }
@@ -4785,7 +4810,17 @@ fn main() -> wry::Result<()> {
 mod tests {
     use super::assoc;
     use super::fit_rect_to_work_area;
+    use super::resize_direction_for;
     use serde_json::json;
+
+    #[test]
+    fn window_resize_directions_map_all_edges() {
+        for k in ["n", "s", "e", "w", "ne", "nw", "se", "sw"] {
+            assert!(resize_direction_for(k).is_some(), "missing direction {k}");
+        }
+        assert!(resize_direction_for("").is_none());
+        assert!(resize_direction_for("center").is_none());
+    }
 
     #[test]
     fn saved_geometry_fits_current_work_area() {

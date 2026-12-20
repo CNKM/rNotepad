@@ -4900,6 +4900,7 @@
   // ================= fullscreen =================
   function toggleFullscreen() {
     state.fullscreen = !state.fullscreen;
+    document.body.classList.toggle('fullscreen', state.fullscreen);
     host({ cmd: 'toggleFullscreen', on: state.fullscreen });
     if (state.fullscreen) showToast(tr('按 F11 退出全屏'));
   }
@@ -5111,6 +5112,18 @@
     var r = btnMenu.getBoundingClientRect();
     showMainMenu(r.left, r.bottom + 4);
   });
+  // frameless window edge resize handles (WebView2 child covers the native border)
+  var resizeHandlesEl = $('resizeHandles');
+  if (resizeHandlesEl) {
+    resizeHandlesEl.addEventListener('mousedown', function (ev) {
+      if (ev.button !== 0 || state.maximized || state.fullscreen) return;
+      var handle = ev.target && ev.target.closest ? ev.target.closest('.rz') : null;
+      if (!handle) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      host({ cmd: 'windowStartResize', dir: handle.getAttribute('data-dir') });
+    });
+  }
   // frameless window controls & titlebar drag
   $('winMin').addEventListener('click', function () { host({ cmd: 'windowMinimize' }); });
   $('winMax').addEventListener('click', function () { host({ cmd: 'windowToggleMaximize' }); });
