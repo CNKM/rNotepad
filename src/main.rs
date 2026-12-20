@@ -327,6 +327,46 @@ fn load_store() -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Cross-process lock for read-modify-write of store.json, so two rNotepad windows
+/// changing different keys do not overwrite each other's update.
+#[cfg(windows)]
+struct StoreLock(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl StoreLock {
+    fn acquire() -> Option<Self> {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        use windows::core::PCWSTR;
+        let name: Vec<u16> = "Local\\rNotepadStoreMutex".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+            let r = WaitForSingleObject(h, 5000);
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                Some(StoreLock(h))
+            } else {
+                let _ = CloseHandle(h);
+                None
+            }
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::ReleaseMutex;
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+#[cfg(not(windows))]
+struct StoreLock;
+#[cfg(not(windows))]
+impl StoreLock {
+    fn acquire() -> Option<Self> { Some(StoreLock) }
+}
+
 fn persist_store(map: &serde_json::Map<String, Value>) {
     let path = store_path();
     if let Some(dir) = path.parent() {
@@ -352,6 +392,7 @@ fn store_update<F: FnOnce(&mut serde_json::Map<String, Value>)>(
     mem: &Rc<RefCell<serde_json::Map<String, Value>>>,
     change: F,
 ) {
+    let _lock = StoreLock::acquire();
     let mut map = mem.borrow_mut();
     let mut fresh = load_store();
     change(&mut fresh);
@@ -360,6 +401,47 @@ fn store_update<F: FnOnce(&mut serde_json::Map<String, Value>)>(
 }
 
 const WIN_STATE_KEY: &str = "rnotepad.window.v1";
+
+/// Large unsaved text tabs are stored as per-tab draft files beside store.json instead
+/// of embedding megabytes in the session JSON on every debounce tick.
+fn valid_draft_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn session_draft_path(id: &str) -> Option<PathBuf> {
+    if !valid_draft_id(id) {
+        return None;
+    }
+    let base = store_path().parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    Some(base.join("session_drafts").join(format!("{}.txt", id)))
+}
+
+fn save_session_draft(id: &str, text: &str) -> bool {
+    let Some(path) = session_draft_path(id) else { return false; };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+    if fs::write(&tmp, text.as_bytes()).is_ok() && fs::rename(&tmp, &path).is_ok() {
+        true
+    } else {
+        let _ = fs::remove_file(&tmp);
+        false
+    }
+}
+
+fn load_session_draft(id: &str) -> Option<String> {
+    let path = session_draft_path(id)?;
+    fs::read_to_string(path).ok()
+}
+
+fn delete_session_draft(id: &str) {
+    if let Some(path) = session_draft_path(id) {
+        let _ = fs::remove_file(path);
+    }
+}
 
 /// Saved normal (non-maximized) window geometry: (x, y, w, h, maximized).
 fn load_window_state(store: &serde_json::Map<String, Value>) -> Option<(i32, i32, u32, u32, bool)> {
@@ -487,6 +569,65 @@ fn preview_mime_for(path: &Path) -> &'static str {
     }
 }
 
+/// Finds an HTML/Text/CSS charset declaration in the first 4 KB and maps it to encoding_rs.
+fn preview_sniff_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let n = bytes.len().min(4096);
+    let head = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
+    let mut rest = head.as_str();
+    while let Some(pos) = rest.find("charset") {
+        let after = &rest[pos + 7..];
+        let after = after.trim_start();
+        let after = after.strip_prefix('=').unwrap_or(after).trim_start();
+        let after = after.strip_prefix('"').or_else(|| after.strip_prefix('\'')).unwrap_or(after);
+        let label: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !label.is_empty() {
+            if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+                return Some(enc);
+            }
+        }
+        rest = &rest[pos + 7..];
+    }
+    None
+}
+
+/// Local preview assets are served as UTF-8. Transcode legacy-encoded text files (BOM,
+/// declared charset, or invalid UTF-8 fallback) so iframes/CSS/JS do not render garbled.
+fn preview_transcode(bytes: Vec<u8>, ext: &str) -> Vec<u8> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return bytes[3..].to_vec();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (s, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return s.into_owned().into_bytes();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (s, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return s.into_owned().into_bytes();
+    }
+    let sniffable = matches!(ext, "html" | "htm" | "css" | "txt");
+    let text_like = sniffable || matches!(ext, "js" | "mjs" | "json");
+    if !text_like {
+        return bytes;
+    }
+    if sniffable {
+        if let Some(enc) = preview_sniff_charset(&bytes) {
+            if enc != encoding_rs::UTF_8 {
+                let (s, _, _) = enc.decode(&bytes);
+                return s.into_owned().into_bytes();
+            }
+        }
+    }
+    if std::str::from_utf8(&bytes).is_err() {
+        let enc = encoding_rs::Encoding::for_label(b"gb18030").unwrap_or(encoding_rs::UTF_8);
+        let (s, _, _) = enc.decode(&bytes);
+        return s.into_owned().into_bytes();
+    }
+    bytes
+}
+
 fn preview_deny(code: u16, msg: &'static str) -> wry::http::Response<Cow<'static, [u8]>> {
     wry::http::Response::builder()
         .status(code)
@@ -515,14 +656,32 @@ fn preview_protocol_response(roots: &PreviewRoots, uri_path: &str) -> wry::http:
     if !allowed {
         return preview_deny(403, "forbidden");
     }
+    let meta = match fs::metadata(&canon) {
+        Ok(m) => m,
+        Err(_) => return preview_deny(404, "not found"),
+    };
+    if !meta.is_file() {
+        return preview_deny(404, "not found");
+    }
+    if meta.len() > PREVIEW_FILE_MAX_BYTES {
+        return preview_deny(413, "file too large");
+    }
     match fs::read(&canon) {
-        Ok(bytes) => wry::http::Response::builder()
-            .status(200)
-            .header("Content-Type", preview_mime_for(&canon))
-            .header("Access-Control-Allow-Origin", "*")
-            .header("Cache-Control", "no-store")
-            .body(Cow::Owned(bytes))
-            .unwrap(),
+        Ok(bytes) => {
+            let ext = canon
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let body = preview_transcode(bytes, &ext);
+            wry::http::Response::builder()
+                .status(200)
+                .header("Content-Type", preview_mime_for(&canon))
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Cache-Control", "no-store")
+                .body(Cow::Owned(body))
+                .unwrap()
+        }
         Err(_) => preview_deny(404, "not found"),
     }
 }
@@ -1024,8 +1183,10 @@ fn find_hex_lines(
                 if out.len() >= HEX_FIND_MAX_MATCHES {
                     return Ok(out);
                 }
+                from = pos + nb.len();
+            } else {
+                from = pos + 1;
             }
-            from = pos + 1;
         }
         line_base += shown.div_ceil(HEX_LINE_BYTES);
         if got < buf.len() {
@@ -1047,6 +1208,10 @@ const TEXT_ROW_CHARS: usize = 200;
 const TEXT_CHUNK_MAX_ROWS: usize = 1024;
 /// Upper bound for one `findText` result set.
 const TEXT_FIND_MAX_MATCHES: usize = 50000;
+/// Upper bound for a single local HTML-preview asset loaded into memory.
+const PREVIEW_FILE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Upper bound for a local image embedded as a base64 data URL in Markdown preview.
+const IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TextEncKind {
@@ -1114,6 +1279,16 @@ fn resolve_text_encoding(path: &Path, requested: &str) -> std::io::Result<(Strin
             // An incomplete sequence at the very end of the sample is still valid UTF-8.
             Err(e) if e.error_len().is_none() => return Ok(("utf-8".to_string(), 0)),
             Err(_) => {}
+        }
+        // HTML/XML/CSS declare their own encoding; honoring that is more reliable than
+        // statistical guessing for short files (e.g. a tiny GBK HTML page).
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        if matches!(ext.as_str(), "html" | "htm" | "xml" | "css") {
+            if let Some(enc) = preview_sniff_charset(&head) {
+                if enc != encoding_rs::UTF_8 {
+                    return Ok((label_for(enc), 0));
+                }
+            }
         }
         let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
         detector.feed(&head, true);
@@ -1558,6 +1733,18 @@ fn fold_ascii_u16(u: u16) -> u16 {
     if (65..=90).contains(&u) { u + 32 } else { u }
 }
 
+/// Simple one-codepoint case fold for literal find in the big-text slow path. Characters
+/// whose lowercase expands to multiple code points (e.g. 'İ') stay unchanged, matching
+/// the JS `i` regex behavior used by the normal editor more closely than `to_lowercase()`.
+#[inline]
+fn fold_char(c: char) -> char {
+    let mut it = c.to_lowercase();
+    match (it.next(), it.next()) {
+        (Some(first), None) => if first == 'ς' { 'σ' } else { first },
+        _ => c,
+    }
+}
+
 /// Maps an absolute byte offset inside the text body to (row, utf16 column) using the
 /// row index. `unit_bytes` is 2 for UTF-16 (column counts code units) and 1 otherwise.
 fn row_col_for_byte(idx: &TextIndex, byte_off: u64, unit_bytes: u64) -> (usize, usize) {
@@ -1601,6 +1788,7 @@ fn find_text_utf16_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
     let mut buf = vec![0u8; (chunk_units + carry_units) * 2];
     let mut carried = 0usize;
     let mut data_start_unit: u64 = 0; // absolute unit index of the first unit in `buf`
+    let mut next_abs: u64 = 0; // absolute start index after the last accepted match
     loop {
         let capacity_bytes = buf.len() - carried * 2;
         let got = read_full(&mut f, &mut buf[carried * 2..])?;
@@ -1615,9 +1803,11 @@ fn find_text_utf16_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
             data.push(u);
         }
         // Start index 0 on the first chunk; later chunks keep one extra leading unit so
-        // starts before index 1 were already checked by the previous chunk.
+        // starts before index 1 were already checked by the previous chunk. `next_abs`
+        // skips starts consumed by a match that crossed the previous chunk edge.
         let scan_from = if data_start_unit == 0 { 0 } else { 1 };
-        let mut i = scan_from;
+        let local_next = next_abs.saturating_sub(data_start_unit) as usize;
+        let mut i = local_next.max(scan_from);
         while i + nlen <= units {
             if i + nlen == units && !at_eof {
                 // The next unit is not in this chunk yet; re-check this start next round.
@@ -1648,6 +1838,9 @@ fn find_text_utf16_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
                         if out.len() >= TEXT_FIND_MAX_MATCHES {
                             return Ok(out);
                         }
+                        next_abs = data_start_unit + (i + nlen) as u64;
+                        i += nlen;
+                        continue;
                     }
                 }
             }
@@ -1689,6 +1882,7 @@ fn find_text_bytes_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
     let mut buf = vec![0u8; chunk_bytes + carry_bytes];
     let mut carried = 0usize;
     let mut data_start_byte: u64 = 0;
+    let mut next_abs: u64 = 0; // absolute start index after the last accepted match
     loop {
         let capacity_bytes = buf.len() - carried;
         let got = read_full(&mut f, &mut buf[carried..])?;
@@ -1699,7 +1893,8 @@ fn find_text_bytes_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
         }
         let data = &buf[..len];
         let scan_from = if data_start_byte == 0 { 0 } else { 1 };
-        let mut i = scan_from;
+        let local_next = next_abs.saturating_sub(data_start_byte) as usize;
+        let mut i = local_next.max(scan_from);
         while i + nlen <= len {
             if i + nlen == len && !at_eof {
                 // The next byte is not in this chunk yet; re-check this start next round.
@@ -1729,6 +1924,9 @@ fn find_text_bytes_ascii(path: &Path, idx: &TextIndex, query: &str, match_case: 
                         if out.len() >= TEXT_FIND_MAX_MATCHES {
                             return Ok(out);
                         }
+                        next_abs = data_start_byte + (i + nlen) as u64;
+                        i += nlen;
+                        continue;
                     }
                 }
             }
@@ -1773,12 +1971,13 @@ fn find_text_rows(path: &Path, idx: &TextIndex, query: &str, match_case: bool, w
     }
     let q_utf16: usize = query.chars().map(|c| c.len_utf16()).sum();
     let carry_max = q_chars.saturating_sub(1);
-    let needle_lc = if match_case { String::new() } else { query.to_lowercase() };
+    let needle_chars: Vec<char> = if match_case { query.chars().collect() } else { query.chars().map(fold_char).collect() };
     let total = idx.row_starts.len();
     let mut carry = String::new();
     let mut carry_chars = 0usize;
     let mut carry_utf16 = 0usize;
-    let mut prev_chars = 0usize;
+    let mut carry_before: Option<char> = None;
+    let mut prev_last: Option<char> = None;
     let mut prev_utf16 = 0usize;
     let mut prev_line: u32 = 0;
     let mut page = 0usize;
@@ -1793,113 +1992,109 @@ fn find_text_rows(path: &Path, idx: &TextIndex, query: &str, match_case: bool, w
                 carry.clear();
                 carry_chars = 0;
                 carry_utf16 = 0;
+                carry_before = None;
             }
+            let row_before = if *line == prev_line { prev_last } else { None };
             let text_chars = text.chars().count();
             let text_utf16: usize = text.chars().map(|c| c.len_utf16()).sum();
-            let mut combined = String::with_capacity(carry.len() + text.len());
-            combined.push_str(&carry);
-            combined.push_str(text);
-            let lower: String;
-            let hay: &str = if match_case {
-                &combined
-            } else {
-                lower = combined.to_lowercase();
-                &lower
-            };
-            let ndl: &str = if match_case { query } else { &needle_lc };
-            let mut from = 0usize;
-            while from + ndl.len() <= hay.len() {
-                let Some(rel) = hay[from..].find(ndl) else { break };
-                let pos = from + rel;
-                // byte offset in `combined` (identical to `hay` for ASCII; Unicode case
-                // folding can change lengths, so map through the char index).
-                let start_char = hay[..pos].chars().count();
-                let mut it = combined.char_indices().skip(start_char);
-                let start_byte = it.next().map(|(b, _)| b).unwrap_or(combined.len());
-                let end_byte = {
-                    let mut b = start_byte;
-                    for _ in 0..q_chars {
-                        match combined[b..].chars().next() {
-                            Some(c) => b += c.len_utf8(),
-                            None => break,
+            // Match character by character on the combined carry + row text. This keeps
+            // one-to-one char positions even when a language's lowercase expands to
+            // several code points, and skips overlapping matches like the JS regex does.
+            let chars: Vec<char> = carry.chars().chain(text.chars()).collect();
+            let combined_before = if carry_chars > 0 { carry_before } else { row_before };
+            let mut next_scan = 0usize;
+            let mut i = 0usize;
+            while i + q_chars <= chars.len() {
+                let first = if match_case { chars[i] } else { fold_char(chars[i]) };
+                let mut ok = first == needle_chars[0];
+                if ok {
+                    for k in 1..q_chars {
+                        let c = if match_case { chars[i + k] } else { fold_char(chars[i + k]) };
+                        if c != needle_chars[k] {
+                            ok = false;
+                            break;
                         }
                     }
-                    b
-                };
-                let after = combined[end_byte..].chars().next().or_else(|| {
-                    if !whole_word { return None; }
-                    // A match ending at a wrapped-row boundary continues on the next row
-                    // of the same logical line; fetch that first character for the check.
-                    if ri + 1 < rows.len() {
-                        let (nt, nline, _) = &rows[ri + 1];
-                        return if *nline == *line { nt.chars().next() } else { None };
-                    }
-                    if page + rows.len() < total {
-                        if let Ok(nr) = read_text_rows(path, idx, page + rows.len(), 1) {
-                            if let Some((nt, nline, _)) = nr.first() {
-                                if *nline == *line { return nt.chars().next(); }
+                }
+                if ok {
+                    let after = chars.get(i + q_chars).copied().or_else(|| {
+                        if !whole_word { return None; }
+                        // A match ending at a wrapped-row boundary continues on the next
+                        // row of the same logical line; fetch that first character.
+                        if ri + 1 < rows.len() {
+                            let (nt, nline, _) = &rows[ri + 1];
+                            return if *nline == *line { nt.chars().next() } else { None };
+                        }
+                        if page + rows.len() < total {
+                            if let Ok(nr) = read_text_rows(path, idx, page + rows.len(), 1) {
+                                if let Some((nt, nline, _)) = nr.first() {
+                                    if *nline == *line { return nt.chars().next(); }
+                                }
                             }
                         }
-                    }
-                    None
-                });
-                let ok = !whole_word || {
-                    let before = combined[..start_byte].chars().next_back();
-                    !before.map(is_word_char).unwrap_or(false) && !after.map(is_word_char).unwrap_or(false)
-                };
-                if ok {
-                    if start_char < carry_chars {
-                        // starts in the previous row (wrapped within the same line)
-                        if row > 0 {
-                            let col_chars = prev_chars - carry_chars + start_char;
-                            let col_utf16: usize = carry.chars().take(start_char).map(|c| c.len_utf16()).sum::<usize>() + (prev_utf16 - carry_utf16);
-                            let _ = col_chars;
-                            out.push((row - 1, col_utf16, q_utf16));
+                        None
+                    });
+                    let before = if i > 0 { chars.get(i - 1).copied() } else { combined_before };
+                    let word_ok = !whole_word || {
+                        !before.map(is_word_char).unwrap_or(false) && !after.map(is_word_char).unwrap_or(false)
+                    };
+                    if word_ok {
+                        let start_char = i;
+                        if start_char < carry_chars {
+                            // starts in the previous row (wrapped within the same line)
+                            if row > 0 {
+                                let col_utf16: usize = carry.chars().take(start_char).map(|c| c.len_utf16()).sum::<usize>() + (prev_utf16 - carry_utf16);
+                                out.push((row - 1, col_utf16, q_utf16));
+                            }
+                        } else {
+                            let col_chars = start_char - carry_chars;
+                            if col_chars < text_chars {
+                                let col_utf16: usize = text.chars().take(col_chars).map(|c| c.len_utf16()).sum();
+                                out.push((row, col_utf16, q_utf16));
+                            }
                         }
-                    } else {
-                        let col_chars = start_char - carry_chars;
-                        if col_chars < text_chars {
-                            let col_utf16: usize = text.chars().take(col_chars).map(|c| c.len_utf16()).sum();
-                            out.push((row, col_utf16, q_utf16));
+                        if out.len() >= TEXT_FIND_MAX_MATCHES {
+                            return Ok(out);
                         }
-                    }
-                    if out.len() >= TEXT_FIND_MAX_MATCHES {
-                        return Ok(out);
+                        let end_in_row = (i + q_chars).saturating_sub(carry_chars);
+                        if end_in_row > next_scan { next_scan = end_in_row; }
+                        i += q_chars;
+                        continue;
                     }
                 }
-                // Advance by one whole character (pos may start a multi-byte character,
-                // so pos + 1 could land inside it and break the next slice).
-                let step = hay[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                from = pos + step;
+                i += 1;
             }
-            // carry = last (q_chars - 1) characters of this row
+            // Carry the unconsumed suffix (up to q_chars - 1 chars) into the next row;
+            // characters already consumed by a match that ended near the row edge are
+            // excluded so the next row never reports an overlapping match.
             if carry_max > 0 {
-                let keep_from = text_chars.saturating_sub(carry_max);
-                let mut byte_at = 0usize;
-                for (ci, (b, _)) in text.char_indices().enumerate() {
-                    if ci == keep_from {
-                        byte_at = b;
-                        break;
-                    }
-                    byte_at = text.len();
-                }
-                if keep_from == 0 {
+                let keep_from = text_chars.saturating_sub(carry_max).max(next_scan);
+                if keep_from >= text_chars {
+                    carry.clear();
+                    carry_chars = 0;
+                    carry_utf16 = 0;
+                    carry_before = None;
+                } else if keep_from == 0 {
                     carry.clear();
                     carry.push_str(text);
                     carry_chars = text_chars;
                     carry_utf16 = text_utf16;
+                    carry_before = row_before;
                 } else {
+                    let byte_at = text.char_indices().nth(keep_from).map(|(b, _)| b).unwrap_or(text.len());
                     carry.clear();
                     carry.push_str(&text[byte_at..]);
                     carry_chars = text_chars - keep_from;
                     carry_utf16 = text[byte_at..].chars().map(|c| c.len_utf16()).sum();
+                    carry_before = text.chars().nth(keep_from - 1);
                 }
             } else {
                 carry.clear();
                 carry_chars = 0;
                 carry_utf16 = 0;
+                carry_before = None;
             }
-            prev_chars = text_chars;
+            prev_last = text.chars().last();
             prev_utf16 = text_utf16;
             prev_line = *line;
         }
@@ -1986,6 +2181,24 @@ fn patch_hex_file(path: &Path, target: Option<&Path>, patches: &[(usize, String)
     }
     f.flush().map_err(|e| format!("{}", e))?;
     Ok(())
+}
+
+/// For HTML/XML/CSS bytes that are not valid UTF-8, use the charset declared inside the
+/// document instead of statistical guessing. Returns an encoding label for decode_bytes.
+fn sniff_declared_text_encoding(path: &Path, bytes: &[u8]) -> Option<String> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "html" | "htm" | "xml" | "css") {
+        return None;
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return None;
+    }
+    let enc = preview_sniff_charset(bytes)?;
+    if enc == encoding_rs::UTF_8 {
+        None
+    } else {
+        Some(label_for(enc))
+    }
 }
 
 /// Builds the `readFile` reply: decoded text, inline hex for small binaries, or a
@@ -2086,7 +2299,8 @@ fn read_file_response(path: &Path, path_str: &str, enc: &str, sniff: bool, req_i
     }
     match fs::read(path) {
         Ok(bytes) => {
-            let (content, encoding, line_ending) = decode_bytes(&bytes, enc);
+            let sniffed = if enc.is_empty() || enc == "auto" { sniff_declared_text_encoding(path, &bytes) } else { None };
+            let (content, encoding, line_ending) = decode_bytes(&bytes, sniffed.as_deref().unwrap_or(enc));
             json!({
                 "type": "fileData",
                 "reqId": req_id,
@@ -3368,7 +3582,7 @@ fn cleanup_old_exe() {
 /// run on worker threads; results come back to the UI thread as `UserEvent::Update`.
 #[cfg(windows)]
 mod updater {
-    use super::{load_store, persist_store, UserEvent, SESSION_KEY, WIN_STATE_KEY};
+    use super::{load_store, persist_store, StoreLock, UserEvent, SESSION_KEY, WIN_STATE_KEY};
     use serde_json::{json, Value};
     use std::ffi::c_void;
     use std::fs;
@@ -3865,6 +4079,7 @@ mod updater {
         if win_state.is_none() && session.is_none() {
             return;
         }
+        let _lock = StoreLock::acquire();
         let mut map = load_store();
         if let Some(v) = win_state {
             map.insert(WIN_STATE_KEY.to_string(), Value::String(v));
@@ -4317,12 +4532,14 @@ fn main() -> wry::Result<()> {
                     let path = PathBuf::from(&path_str);
                     let msg = match get_text_index(&path, &path_str, &enc).and_then(|idx| find_text_rows(&path, &idx, &query, match_case, whole_word)) {
                         Ok(matches) => {
+                            let capped = matches.len() >= TEXT_FIND_MAX_MATCHES;
                             let arr: Vec<Value> = matches.iter().map(|(row, col, len)| json!([row, col, len])).collect();
                             json!({
                                 "type": "textMatches",
                                 "reqId": req_id,
                                 "path": path_str,
-                                "matches": arr
+                                "matches": arr,
+                                "capped": capped
                             })
                         }
                         Err(e) => json!({
@@ -4530,21 +4747,43 @@ fn main() -> wry::Result<()> {
                     let base = payload.get("basePath").and_then(|x| x.as_str()).unwrap_or("");
                     let target = payload.get("path").and_then(|x| x.as_str()).unwrap_or("");
                     let resolved = resolve_relative(base, target);
+                    let mut err: &str = "read_failed";
                     if let Some(p) = resolved {
-                        if let Ok(bytes) = fs::read(&p) {
-                            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-                            let data_url = format!("data:{};base64,{}", mime_for(&p), encoded);
-                            send_to_js(
-                                &ipc_slot,
-                                &json!({"type": "image", "reqId": req_id, "dataUrl": data_url}),
-                            );
-                            return;
+                        if let Ok(meta) = fs::metadata(&p) {
+                            if !meta.is_file() {
+                                err = "read_failed";
+                            } else if meta.len() > IMAGE_MAX_BYTES {
+                                err = "too_large";
+                            } else if let Ok(bytes) = fs::read(&p) {
+                                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                                let data_url = format!("data:{};base64,{}", mime_for(&p), encoded);
+                                send_to_js(
+                                    &ipc_slot,
+                                    &json!({"type": "image", "reqId": req_id, "dataUrl": data_url}),
+                                );
+                                return;
+                            }
                         }
                     }
                     send_to_js(
                         &ipc_slot,
-                        &json!({"type": "image", "reqId": req_id, "dataUrl": Value::Null}),
+                        &json!({"type": "image", "reqId": req_id, "dataUrl": Value::Null, "error": err}),
                     );
+                }
+                "sessionDraftSave" => {
+                    let id = payload.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let text = payload.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let ok = save_session_draft(&id, &text);
+                    send_to_js(&ipc_slot, &json!({"type": "sessionDraft", "reqId": req_id, "id": id, "ok": ok}));
+                }
+                "sessionDraftLoad" => {
+                    let id = payload.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let text = load_session_draft(&id);
+                    send_to_js(&ipc_slot, &json!({"type": "sessionDraftData", "reqId": req_id, "id": id, "text": text}));
+                }
+                "sessionDraftDelete" => {
+                    let id = payload.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    delete_session_draft(id);
                 }
                 "openExternal" => {
                     let url = payload.get("url").and_then(|x| x.as_str()).unwrap_or("");
@@ -5303,5 +5542,106 @@ mod tests {
         assert_eq!(super::swap_extension("demo.js", "txt"), "demo.txt");
         assert_eq!(super::swap_extension("v1.2 notes", "txt"), "v1.2 notes.txt");
         assert_eq!(super::swap_extension("", "txt"), "");
+    }
+
+    #[test]
+    fn find_semantics_non_overlap_case_fold_and_wrap_boundaries() {
+        let tag = std::process::id();
+        // ASCII fast path: "aa" in "aaaa" is two non-overlapping matches, not three.
+        let f1 = std::env::temp_dir().join(format!("rnotepad_find_overlap_{}.txt", tag));
+        std::fs::write(&f1, b"aaaa").unwrap();
+        let idx1 = super::build_text_index(&f1, &f1.to_string_lossy(), "utf-8").unwrap();
+        assert_eq!(
+            super::find_text_rows(&f1, &idx1, "aa", true, false).unwrap(),
+            vec![(0, 0, 2), (0, 2, 2)]
+        );
+        assert!(super::find_text_rows(&f1, &idx1, "aa", true, true).unwrap().is_empty());
+        let _ = std::fs::remove_file(&f1);
+
+        // UTF-16LE fast path has the same non-overlap rule.
+        let f2 = std::env::temp_dir().join(format!("rnotepad_find_overlap16_{}.txt", tag));
+        let mut u16bytes = vec![0xFF, 0xFE];
+        for ch in "aaaa".encode_utf16() {
+            u16bytes.extend_from_slice(&ch.to_le_bytes());
+        }
+        std::fs::write(&f2, &u16bytes).unwrap();
+        let idx2 = super::build_text_index(&f2, &f2.to_string_lossy(), "utf-16le").unwrap();
+        assert_eq!(
+            super::find_text_rows(&f2, &idx2, "aa", true, false).unwrap(),
+            vec![(0, 0, 2), (0, 2, 2)]
+        );
+        let _ = std::fs::remove_file(&f2);
+
+        // Hex dump find is non-overlapping too.
+        let f3 = std::env::temp_dir().join(format!("rnotepad_find_hex_{}.bin", tag));
+        std::fs::write(&f3, [0xAAu8, 0xAA, 0xBB]).unwrap();
+        assert_eq!(
+            super::find_hex_lines(&f3, "aa", false, false).unwrap(),
+            vec![(0, 0, 2), (0, 2, 2)]
+        );
+        let _ = std::fs::remove_file(&f3);
+
+        // Slow path: one-codepoint case fold matches Σ/σ/ς but not overlapping matches.
+        let f4 = std::env::temp_dir().join(format!("rnotepad_find_greek_{}.txt", tag));
+        std::fs::write(&f4, "Σίσυφος".as_bytes()).unwrap();
+        let idx4 = super::build_text_index(&f4, &f4.to_string_lossy(), "utf-8").unwrap();
+        assert_eq!(
+            super::find_text_rows(&f4, &idx4, "σ", false, false).unwrap(),
+            vec![(0, 0, 1), (0, 2, 1), (0, 6, 1)]
+        );
+        assert_eq!(super::find_text_rows(&f4, &idx4, "σ", true, false).unwrap(), vec![(0, 2, 1)]);
+        let _ = std::fs::remove_file(&f4);
+
+        // Slow path across wrapped rows: 400 identical chars make 200 non-overlapping
+        // "中中" matches, with none starting on the last char of row 0.
+        let f5 = std::env::temp_dir().join(format!("rnotepad_find_wrap_{}.txt", tag));
+        std::fs::write(&f5, "中".repeat(400).as_bytes()).unwrap();
+        let idx5 = super::build_text_index(&f5, &f5.to_string_lossy(), "utf-8").unwrap();
+        let m5 = super::find_text_rows(&f5, &idx5, "中中", true, false).unwrap();
+        assert_eq!(m5.len(), 200);
+        assert_eq!(m5[0], (0, 0, 2));
+        assert_eq!(m5[99], (0, 198, 2));
+        assert_eq!(m5[100], (1, 0, 2));
+        assert_eq!(m5[199], (1, 198, 2));
+        let _ = std::fs::remove_file(&f5);
+
+        // Whole-word check for a match starting at the last char of a wrapped row must
+        // see the character before the carry in the previous row.
+        let f6 = std::env::temp_dir().join(format!("rnotepad_find_wrapword_{}.txt", tag));
+        let mut line = "a".repeat(199);
+        line.push_str("中文");
+        line.push_str(&" ".repeat(300));
+        std::fs::write(&f6, line.as_bytes()).unwrap();
+        let idx6 = super::build_text_index(&f6, &f6.to_string_lossy(), "utf-8").unwrap();
+        assert!(super::find_text_rows(&f6, &idx6, "中文", true, true).unwrap().is_empty());
+        assert_eq!(super::find_text_rows(&f6, &idx6, "中文", true, false).unwrap(), vec![(0, 199, 2)]);
+        let _ = std::fs::remove_file(&f6);
+    }
+
+    #[test]
+    fn preview_transcode_handles_legacy_charsets_and_draft_ids() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("<meta charset=\"gbk\"><p>中文</p>");
+        let out = super::preview_transcode(gbk.into_owned(), "html");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("中文"));
+        assert!(text.contains("charset=\"gbk\""));
+        let (gbk_css, _, _) = encoding_rs::GBK.encode("@charset \"gbk\"; body { content: \"中文\"; }");
+        let out_css = super::preview_transcode(gbk_css.into_owned(), "css");
+        assert!(String::from_utf8(out_css).unwrap().contains("中文"));
+        let mut u16 = vec![0xFF, 0xFE];
+        for ch in "中文".encode_utf16() {
+            u16.extend_from_slice(&ch.to_le_bytes());
+        }
+        assert_eq!(super::preview_transcode(u16, "html"), "中文".as_bytes());
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice("ok".as_bytes());
+        assert_eq!(super::preview_transcode(bom, "txt"), b"ok".to_vec());
+        assert!(super::valid_draft_id("dabc123"));
+        assert!(super::valid_draft_id("d-1_2"));
+        assert!(!super::valid_draft_id(""));
+        assert!(!super::valid_draft_id("../evil"));
+        assert!(!super::valid_draft_id("a/b"));
+        assert!(!super::valid_draft_id("a\\b"));
+        assert!(!super::valid_draft_id(&"x".repeat(81)));
     }
 }

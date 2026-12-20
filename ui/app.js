@@ -135,6 +135,8 @@
   var scrollSyncLock = null;
   var activeHeadingRaf = 0;
   var pendingReqs = Object.create(null);
+// Shared result cap for every view's literal/regex find (Rust uses the same 50000).
+var FIND_MAX_MATCHES = 50000;
   var updateState = { phase: 'idle', version: '', tag: '', url: '', size: 0, percent: 0, code: '', detail: '' };
   var aboutUpdateEls = null;
 
@@ -148,6 +150,10 @@
     } catch (e) {}
   }
   function saveSettings() { try { storeSet('rnotepad.settings.v1', JSON.stringify(state.settings)); } catch (e) {} }
+  var lastOpacity = null;
+  var lastAlwaysOnTop = null;
+  var opacityRaf = 0;
+  var opacitySaveTimer = 0;
 
   // ================= i18n (zh / en / ja) =================
   var I18N = window.__i18n || {};
@@ -275,6 +281,7 @@
   }
   function applyOpacity(value) {
     var v = clamp(parseFloat(value) || 1, 0.3, 1);
+    lastOpacity = v;
     var light = document.body.getAttribute('data-theme') === 'light';
     host({ cmd: 'setOpacity', value: v, tint: light ? '#ffffff' : '#0d0f12' });
     var root = document.documentElement;
@@ -433,7 +440,7 @@
     else renderTabs();
   }
 
-  function readFileForTab(tab, encOverride) {
+  function readFileForTab(tab, encOverride, done) {
     tab.loading = true;
     var enc = encOverride || state.settings.decoding || 'auto';
     // Reopening with an explicit encoding forces a text decode (escape hatch for binaries);
@@ -478,6 +485,7 @@
         else tab.kind = 'text';
         if (tab.id === state.activeId) applyTabToUi(); else renderTabs();
         scheduleSessionSave();
+        if (done) done(true);
       } else if (res.type === 'fileError') {
         // A tab restored from the last session whose file is gone is dropped quietly.
         if (!tab.restored) showErrorDialog(tr('文件打开错误'), trf('抱歉，文件 "{0}" 无法打开：{1}', tab.path, res.error));
@@ -490,6 +498,7 @@
         } else renderTabs();
         if (!state.tabs.length && tab.restored) newUntitledTab(true);
         scheduleSessionSave();
+        if (done) done(false);
       }
     });
   }
@@ -505,16 +514,68 @@
     return trf('第 {0} 行超出文件范围', line);
   }
 
+  // ---- per-tab save queue ----
+  // Every save (auto-save, Ctrl+S, close, exit, update) goes through one per-tab queue.
+  // Requests arriving while a save is in flight are coalesced: after the in-flight save
+  // completes, the queue saves again only if the tab is still dirty (or Save As was asked).
+  function finishSaveRequest(tab, req, result) {
+    tab._saving = false;
+    if (req.done) req.done(result);
+    var q = tab._saveQueue || [];
+    if (result !== 'saved') {
+      tab._saveQueue = [];
+      q.forEach(function (w) { if (w.done) w.done(result); });
+      return;
+    }
+    pumpSaveQueue(tab);
+  }
+
+  function pumpSaveQueue(tab) {
+    if (tab._saving) return;
+    var q = tab._saveQueue || [];
+    if (state.tabs.indexOf(tab) < 0) {
+      tab._saveQueue = [];
+      q.forEach(function (w) { if (w.done) w.done('saved'); });
+      return;
+    }
+    while (q.length) {
+      var req = q[0];
+      if (req.coalesce && !req.opts.saveAs && !tab.dirty) {
+        q.shift();
+        if (req.done) req.done('saved');
+        continue;
+      }
+      q.shift();
+      tab._saving = true;
+      startSave(tab, req.opts, function (result) { finishSaveRequest(tab, req, result); });
+      return;
+    }
+    tab._saveQueue = [];
+  }
+
+  function saveTab(tab, opts, done) {
+    if (!tab) { if (done) done('error'); return; }
+    opts = opts || {};
+    if (tab.bigText) {
+      showToast(tr('大文本预览为只读，无法保存'), 'err');
+      if (done) done('error');
+      return;
+    }
+    if (!tab._saveQueue) tab._saveQueue = [];
+    tab._saveQueue.push({ opts: opts, done: done || null, coalesce: !!tab._saving || tab._saveQueue.length > 0 });
+    pumpSaveQueue(tab);
+  }
+
   // Inline binary (≤ 256 KB): the whole hex text is parsed back to bytes by Rust; the tab
   // is then re-read so the dump is re-flowed at 16 bytes per line.
-  function saveInlineHexTab(tab, opts) {
+  function saveInlineHexTab(tab, opts, done) {
+    var content = tab.text;
     request('saveHex', {
       path: opts.saveAs ? null : (tab.path || null),
-      hexText: tab.text,
+      hexText: content,
       defaultName: tab.name || 'untitled.bin',
       lang: state.settings.lang
     }, function (res) {
-      tab._saving = false;
       if (res.type === 'saved') {
         tab.path = res.path;
         tab.name = basename(res.path);
@@ -522,23 +583,34 @@
         tab.external = null;
         tab.ignoreMtime = 0; tab.ignoreMissing = false;
         addRecent(res.path);
-        readFileForTab(tab);
+        if (tab.text === content) readFileForTab(tab);
+        else {
+          // Edited again while the save was in flight: keep the newer edits and mark
+          // them dirty instead of overwriting them with the re-read dump.
+          tab.savedText = content;
+          recomputeDirty(tab);
+          if (tab.id === state.activeId) updateActiveTabDirty();
+        }
         showToast(tr('已保存'));
-        if (tab._afterSave) { var f = tab._afterSave; tab._afterSave = null; tab._afterSaveCancel = null; f(); }
+        done('saved');
       } else if (res.type === 'saveCanceled') {
-        if (tab._afterSaveCancel) { var c = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c(); }
+        done('canceled');
       } else if (res.type === 'saveError') {
         showErrorDialog(tr('文件保存错误'), trf('抱歉，文件 "{0}" 无法保存：{1}', res.path || tab.name, hexSaveErrorText(res.error)));
-        if (tab._afterSaveCancel) { var c2 = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c2(); }
+        done('error');
       }
     });
   }
 
   // Paged binary (> 256 KB): edited lines are written back as same-size byte patches.
-  function saveBigHexTab(tab, opts) {
+  function saveBigHexTab(tab, opts, done) {
     var h = tab.hex;
+    var sent = Object.create(null);
     var patches = [];
-    for (var k in h.edits) patches.push([parseInt(k, 10), h.edits[k]]);
+    for (var k in h.edits) {
+      sent[k] = h.edits[k];
+      patches.push([parseInt(k, 10), h.edits[k]]);
+    }
     request('saveHexEdits', {
       path: tab.path,
       saveAs: !!opts.saveAs,
@@ -546,20 +618,23 @@
       defaultName: tab.name || 'untitled.bin',
       lang: state.settings.lang
     }, function (res) {
-      tab._saving = false;
       if (res.type === 'saved') {
         if (res.path !== tab.path) { tab.path = res.path; tab.name = basename(res.path); addRecent(res.path); }
         tab.mtime = res.mtime;
         tab.external = null;
         tab.ignoreMtime = 0; tab.ignoreMissing = false;
         if (h.bufLines) {
-          for (var k2 in h.edits) {
+          for (var k2 in sent) {
             var ln = parseInt(k2, 10);
-            if (ln >= h.bufStart && ln < h.bufStart + h.bufLines.length) h.bufLines[ln - h.bufStart] = h.edits[k2];
+            if (ln >= h.bufStart && ln < h.bufStart + h.bufLines.length) h.bufLines[ln - h.bufStart] = sent[k2];
           }
         }
-        h.edits = Object.create(null);
-        h.undo = []; h.redo = [];
+        // Drop only the edits that were actually written; edits made while the save was
+        // in flight stay pending (and keep the tab dirty).
+        for (var k3 in h.edits) {
+          if (sent[k3] === h.edits[k3]) delete h.edits[k3];
+        }
+        if (!Object.keys(h.edits).length) { h.undo = []; h.redo = []; }
         h.sel = null; h.findAfter = null;
         recomputeDirty(tab);
         h.first = -1; h.last = -1; h.topPx = null;
@@ -571,53 +646,45 @@
         }
         renderTabs();
         showToast(tr('已保存'));
-        if (tab._afterSave) { var f = tab._afterSave; tab._afterSave = null; tab._afterSaveCancel = null; f(); }
+        done('saved');
       } else if (res.type === 'saveCanceled') {
-        if (tab._afterSaveCancel) { var c = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c(); }
+        done('canceled');
       } else if (res.type === 'saveError') {
         showErrorDialog(tr('文件保存错误'), trf('抱歉，文件 "{0}" 无法保存：{1}', res.path || tab.name, hexSaveErrorText(res.error)));
-        if (tab._afterSaveCancel) { var c2 = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c2(); }
+        done('error');
       }
     });
   }
 
-  function saveTab(tab, opts) {
-    opts = opts || {};
-    if (!tab) return;
-    if (tab.bigText) {
-      showToast(tr('大文本预览为只读，无法保存'), 'err');
-      if (tab._afterSaveCancel) { var c0 = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c0(); }
-      return;
-    }
-    if (tab._saving) return;
-    tab._saving = true;
+  function startSave(tab, opts, done) {
     if (tab.kind === 'binary') {
-      if (tab.big && tab.hex) saveBigHexTab(tab, opts);
-      else saveInlineHexTab(tab, opts);
+      if (tab.big && tab.hex) saveBigHexTab(tab, opts, done);
+      else saveInlineHexTab(tab, opts, done);
       return;
     }
     var content = tab.text;
+    var encoding = tab.encoding;
+    var lineEnding = tab.lineEnding;
     request(opts.saveAs ? 'saveAs' : 'save', {
       path: opts.saveAs ? null : (tab.path || null),
       content: content,
-      encoding: tab.encoding,
-      lineEnding: tab.lineEnding,
+      encoding: encoding,
+      lineEnding: lineEnding,
       defaultName: tab.name || 'untitled.txt',
       lang: state.settings.lang
     }, function (res) {
-      tab._saving = false;
       if (res.type === 'saved') {
         tab.path = res.path;
         tab.name = basename(res.path);
         tab.savedText = content;
-        tab.savedEncoding = tab.encoding;
-        tab.savedLineEnding = tab.lineEnding;
+        tab.savedEncoding = encoding;
+        tab.savedLineEnding = lineEnding;
         tab.mtime = res.mtime;
         tab.external = null;
         tab.ignoreMtime = 0; tab.ignoreMissing = false;
         recomputeDirty(tab);
+        if (!tab.dirty) releaseTabDraft(tab);
         addRecent(res.path);
-        // Content changed while the save was in flight (or a second save was dropped): save again.
         if (tab.dirty && state.tabs.indexOf(tab) >= 0) scheduleAutoSave(tab);
         var newKind = isMdPath(res.path) ? 'md' : (isHtmlPath(res.path) ? 'html' : 'text');
         if (newKind !== tab.kind) {
@@ -629,12 +696,12 @@
         }
         renderTabs();
         showToast(tr('已保存'));
-        if (tab._afterSave) { var f = tab._afterSave; tab._afterSave = null; tab._afterSaveCancel = null; f(); }
+        done('saved');
       } else if (res.type === 'saveCanceled') {
-        if (tab._afterSaveCancel) { var c = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c(); }
+        done('canceled');
       } else if (res.type === 'saveError') {
         showErrorDialog(tr('文件保存错误'), trf('抱歉，文件 "{0}" 无法保存：{1}', res.path, res.error));
-        if (tab._afterSaveCancel) { var c2 = tab._afterSaveCancel; tab._afterSave = null; tab._afterSaveCancel = null; c2(); }
+        done('error');
       }
     });
   }
@@ -652,6 +719,26 @@
     state.tabs.forEach(function (t) { if (t.dirty) saveTab(t); });
   }
 
+  // Save the given dirty tabs one after another, then run onDone. A canceled Save As dialog
+  // or a save error stops the sequence and calls onAbort (if provided).
+  function saveAllThen(tabs, onDone, onAbort) {
+    var list = tabs.slice();
+    var i = 0;
+    function next() {
+      while (i < list.length) {
+        var tab = list[i++];
+        if (state.tabs.indexOf(tab) < 0 || !tab.dirty) continue;
+        saveTab(tab, {}, function (result) {
+          if (result === 'saved') next();
+          else if (onAbort) onAbort(result);
+        });
+        return;
+      }
+      onDone();
+    }
+    next();
+  }
+
   function closeTab(id) {
     var tab = null;
     for (var i = 0; i < state.tabs.length; i++) if (state.tabs[i].id === id) { tab = state.tabs[i]; break; }
@@ -660,7 +747,9 @@
       showDialog({
         title: tr('是否保存更改？'), body: trf('是否保存对 “{0}” 的更改？', tab.name),
         buttons: [
-          { label: tr('保存'), primary: true, onClick: function () { tab._afterSave = function () { reallyCloseTab(id); }; tab._afterSaveCancel = null; saveTab(tab); } },
+          { label: tr('保存'), primary: true, onClick: function () {
+              saveTab(tab, {}, function (res) { if (res === 'saved') reallyCloseTab(id); });
+            } },
           { label: tr('不保存'), onClick: function () { reallyCloseTab(id); } },
           { label: tr('取消'), onClick: function () {} }
         ]
@@ -669,9 +758,7 @@
     }
     if (tab.dirty && tab.path) {
       // Close only after the save succeeds; on failure the tab stays open and the error dialog shows.
-      tab._afterSave = function () { reallyCloseTab(id); };
-      tab._afterSaveCancel = null;
-      saveTab(tab);
+      saveTab(tab, {}, function (res) { if (res === 'saved') reallyCloseTab(id); });
       return;
     }
     reallyCloseTab(id);
@@ -682,6 +769,7 @@
     for (var i = 0; i < state.tabs.length; i++) if (state.tabs[i].id === id) { idx = i; break; }
     if (idx < 0) return;
     var wasActive = state.activeId === id;
+    releaseTabDraft(state.tabs[idx]);
     state.tabs.splice(idx, 1);
     if (wasActive) {
       state.activeId = null;
@@ -702,13 +790,25 @@
     if (!targets.length) return;
     var hasUnsavedUntitled = targets.some(function (t) { return t.dirty && !t.path; });
     function doClose() {
-      targets.forEach(function (t) {
-        if (t.dirty && t.path) {
-          t._afterSave = function () { reallyCloseTab(t.id); };
-          t._afterSaveCancel = null;
-          saveTab(t);
-        } else reallyCloseTab(t.id);
-      });
+      var pending = targets.slice();
+      function step() {
+        while (pending.length) {
+          var t = pending[0];
+          if (state.tabs.indexOf(t) < 0) { pending.shift(); continue; }
+          if (t.dirty && t.path) {
+            saveTab(t, {}, function (res) {
+              if (res !== 'saved') return; // canceled or error: leave this and remaining tabs open
+              reallyCloseTab(t.id);
+              pending.shift();
+              step();
+            });
+            return;
+          }
+          pending.shift();
+          reallyCloseTab(t.id);
+        }
+      }
+      step();
     }
     if (hasUnsavedUntitled) {
       showDialog({
@@ -1484,7 +1584,7 @@
       var arr = byLine[keys[i]];
       arr.sort(function (a, b) { return a[0] - b[0]; });
       for (var j = 0; j < arr.length; j++) out.push([keys[i], arr[j][0], arr[j][1]]);
-      if (out.length >= 50000) { capped = true; break; }
+      if (out.length >= FIND_MAX_MATCHES) { capped = true; break; }
     }
     out.capped = capped;
     return out;
@@ -1629,7 +1729,7 @@
       } else {
         var pick = h.matchIdx >= 0 && h.matchIdx < h.matches.length ? h.matchIdx : 0;
         h.matchIdx = pick;
-        findCountEl.textContent = (pick + 1) + '/' + h.matches.length;
+        findCountEl.textContent = formatFindCount(pick, h.matches.length, h.findCapped);
       }
       cb(h.matches);
     });
@@ -2052,7 +2152,7 @@
       size: res.size || 0, rows: res.rows || 0, lines: res.lines || 1, enc: res.encoding || 'utf-8',
       lh: 0, scale: 1, bufStart: -1, bufLines: null, pending: null, wantFirst: 0, wantLast: 0,
       first: -1, last: -1, topPx: null, selRow: 0, selMeta: null, jumpTop: null,
-      matches: null, matchMap: null, matchIdx: -1, findKey: '', findPendingKey: '', findSeq: 0
+      matches: null, matchMap: null, matchIdx: -1, findKey: '', findPendingKey: '', findSeq: 0, findCapped: false
     };
   }
 
@@ -2278,7 +2378,7 @@
     if (!q) {
       findCountEl.textContent = '';
       tx.findSeq++;
-      tx.matches = null; tx.matchMap = null; tx.matchIdx = -1; tx.findKey = ''; tx.findPendingKey = '';
+      tx.matches = null; tx.matchMap = null; tx.matchIdx = -1; tx.findKey = ''; tx.findPendingKey = ''; tx.findCapped = false;
       renderBigTextWindow(tab, true);
       return;
     }
@@ -2302,6 +2402,7 @@
       }
       tx.findKey = fkey;
       tx.matches = res.matches || [];
+      tx.findCapped = !!res.capped;
       tx.matchMap = Object.create(null);
       var i;
       for (i = 0; i < tx.matches.length; i++) {
@@ -2343,7 +2444,7 @@
       if (idx < 0) idx = tx.matches.length - 1;
     }
     tx.matchIdx = idx;
-    findCountEl.textContent = (idx + 1) + '/' + tx.matches.length;
+    findCountEl.textContent = formatFindCount(idx, tx.matches.length, tx.findCapped);
     bigTextScrollToRow(tab, tx.matches[idx][0], true);
   }
 
@@ -3020,8 +3121,13 @@
         request('readImage', { path: srcPath, basePath: tab.path || '' }, function (res) {
           if (res.dataUrl) {
             state.imageCache[key] = res.dataUrl;
+            var keys = Object.keys(state.imageCache);
+            if (keys.length > 32) delete state.imageCache[keys[0]];
             img.src = res.dataUrl;
-          } else img.classList.add('img-broken');
+          } else {
+            img.classList.add('img-broken');
+            if (res.error === 'too_large') img.title = tr('图片超过 32 MB，未加载');
+          }
         });
       })(imgs[i]);
     }
@@ -3047,13 +3153,26 @@
     return HTML_PREVIEW_ORIGIN + '/p/' + encoded;
   }
 
+  // tab.text is already decoded to a JS string; the preview iframe receives it as UTF-8
+  // via srcdoc, so a legacy <meta charset="gbk"> left in the source would mis-decode it.
+  function normalizeHtmlPreviewCharset(html) {
+    return String(html == null ? '' : html).replace(/<meta\b[^>]*>/gi, function (tag) {
+      if (/\bcharset\s*=/i.test(tag)) return '<meta charset="utf-8">';
+      if (/\bhttp-equiv\s*=\s*["']?content-type/i.test(tag)) {
+        return '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">';
+      }
+      return tag;
+    });
+  }
+
   function injectBaseTag(html, baseUrl) {
-    var tag = '<base href="' + escapeHtml(baseUrl) + '">';
-    var m = /<head\b[^>]*>/i.exec(html);
-    if (m) return html.slice(0, m.index + m[0].length) + tag + html.slice(m.index + m[0].length);
-    var m2 = /<html\b[^>]*>/i.exec(html);
-    if (m2) return html.slice(0, m2.index + m2[0].length) + tag + html.slice(m2.index + m2[0].length);
-    return tag + html;
+    var clean = normalizeHtmlPreviewCharset(html);
+    var tag = '<meta charset="utf-8"><base href="' + escapeHtml(baseUrl) + '">';
+    var m = /<head\b[^>]*>/i.exec(clean);
+    if (m) return clean.slice(0, m.index + m[0].length) + tag + clean.slice(m.index + m[0].length);
+    var m2 = /<html\b[^>]*>/i.exec(clean);
+    if (m2) return clean.slice(0, m2.index + m2[0].length) + tag + clean.slice(m2.index + m2[0].length);
+    return tag + clean;
   }
 
   function extractHtmlHeadings(text) {
@@ -3139,7 +3258,7 @@
     frame.className = 'html-preview-frame';
     frame.setAttribute('sandbox', state.settings.htmlPreviewScripts ? 'allow-scripts' : '');
     frame.setAttribute('title', tab.name || 'html preview');
-    frame.setAttribute('srcdoc', tab.path ? injectBaseTag(tab.text, htmlBaseUrl(tab.path)) : tab.text);
+    frame.setAttribute('srcdoc', tab.path ? injectBaseTag(tab.text, htmlBaseUrl(tab.path)) : normalizeHtmlPreviewCharset(tab.text));
     contentEl.appendChild(frame);
     buildOutline();
     updateStatusBar();
@@ -3524,55 +3643,110 @@
     if (findInput.value) findNext(1);
   }
 
+  // Text-node map for the rendered Markdown viewer, so find can search and select only
+  // inside #viewer (never the toolbar or find bar) with the same regex rules as the editor.
+  function viewerTextMap(viewer) {
+    var nodes = [];
+    var walker = document.createTreeWalker(viewer, NodeFilter.SHOW_TEXT);
+    var n, total = 0;
+    while ((n = walker.nextNode())) {
+      var v = n.nodeValue || '';
+      if (!v) continue;
+      nodes.push({ node: n, start: total, end: total + v.length });
+      total += v.length;
+    }
+    return { nodes: nodes, text: nodes.map(function (x) { return x.node.nodeValue; }).join('') };
+  }
+
+  function viewerPointOffset(viewer, map, container, offset) {
+    if (container.nodeType === 3) {
+      for (var i = 0; i < map.nodes.length; i++) {
+        if (map.nodes[i].node === container) return map.nodes[i].start + offset;
+      }
+      return -1;
+    }
+    try {
+      var pre = document.createRange();
+      pre.selectNodeContents(viewer);
+      pre.setEnd(container, offset);
+      return pre.toString().length;
+    } catch (e) { return -1; }
+  }
+
+  function viewerSelectionOffsets(viewer, map) {
+    var sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    var r = sel.getRangeAt(0);
+    if (!viewer.contains(r.startContainer) || !viewer.contains(r.endContainer)) return null;
+    var start = viewerPointOffset(viewer, map, r.startContainer, r.startOffset);
+    var end = viewerPointOffset(viewer, map, r.endContainer, r.endOffset);
+    if (start < 0 || end < 0) return null;
+    return { start: start, end: end };
+  }
+
+  function viewerSelectRange(viewer, map, start, end) {
+    var nodes = map.nodes;
+    if (!nodes.length) return;
+    function point(off, forEnd) {
+      var i, e;
+      if (forEnd) {
+        for (i = 0; i < nodes.length; i++) {
+          e = nodes[i];
+          if (off <= e.end) return { node: e.node, offset: Math.max(0, Math.min(e.node.nodeValue.length, off - e.start)) };
+        }
+        e = nodes[nodes.length - 1];
+        return { node: e.node, offset: e.node.nodeValue.length };
+      }
+      for (i = 0; i < nodes.length; i++) {
+        e = nodes[i];
+        if (off < e.end) return { node: e.node, offset: Math.max(0, Math.min(e.node.nodeValue.length, off - e.start)) };
+      }
+      e = nodes[nodes.length - 1];
+      return { node: e.node, offset: e.node.nodeValue.length };
+    }
+    var a = point(start, false), b = point(end, true);
+    if (!a || !b) return;
+    try {
+      var r = document.createRange();
+      r.setStart(a.node, a.offset);
+      r.setEnd(b.node, b.offset);
+      var sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      var rect = r.getBoundingClientRect();
+      var vr = viewer.getBoundingClientRect();
+      if (rect.height > 0 || rect.top !== 0 || rect.bottom !== 0) {
+        if (rect.top < vr.top + 8) viewer.scrollTop -= (vr.top + 8 - rect.top);
+        else if (rect.bottom > vr.bottom - 8) viewer.scrollTop += (rect.bottom - vr.bottom + 8);
+      }
+    } catch (e) {}
+  }
+
   function viewerFind(dir) {
     var q = findInput.value;
     if (!q) { findCountEl.textContent = ''; return; }
     if (optRegex.checked) { showToast(tr('阅读视图不支持正则查找，请按 F2/F3 进入编辑'), 'err'); return; }
     var viewer = $('viewer');
     if (!viewer) return;
-    var text = viewer.textContent || '';
-    var pat = escapeRegExp(q);
-    if (optWholeWord.checked) pat = '\\b(?:' + pat + ')\\b';
-    var re = new RegExp(pat, optMatchCase.checked ? 'g' : 'gi');
-    var count = 0, m;
-    while ((m = re.exec(text)) !== null) { count++; if (m[0].length === 0) re.lastIndex++; }
-    if (!count) { findCountEl.textContent = tr('未找到'); return; }
-    var found = false;
-    try { found = window.find(q, optMatchCase.checked, dir < 0, true, optWholeWord.checked, false, false); } catch (e) {}
-    if (!found) { findCountEl.textContent = tr('未找到'); return; }
-    var idx = 1;
-    try {
-      var sel = window.getSelection();
-      if (sel && sel.rangeCount) {
-        var r = sel.getRangeAt(0);
-        var off = -1;
-        if (r.startContainer.nodeType === 3) {
-          var total = 0;
-          var walker = document.createTreeWalker(viewer, NodeFilter.SHOW_TEXT);
-          var n;
-          while ((n = walker.nextNode())) {
-            if (n === r.startContainer) { off = total + r.startOffset; break; }
-            total += n.nodeValue.length;
-          }
-        } else {
-          var pre = document.createRange();
-          pre.selectNodeContents(viewer);
-          pre.setEnd(r.startContainer, r.startOffset);
-          off = pre.toString().length;
-        }
-        if (off >= 0) {
-          re.lastIndex = 0;
-          idx = 1;
-          while ((m = re.exec(text)) !== null) {
-            if (m.index >= off) break;
-            idx++;
-            if (m[0].length === 0) re.lastIndex++;
-          }
-          if (idx > count) idx = count;
-        }
+    var map = viewerTextMap(viewer);
+    var matches = collectMatchesInText(map.text, q, { matchCase: optMatchCase.checked, wholeWord: optWholeWord.checked, regex: false });
+    if (matches.error) { findCountEl.textContent = matches.error; showToast(matches.error, 'err'); return; }
+    if (!matches.length) { findCountEl.textContent = tr('未找到'); return; }
+    var cur = viewerSelectionOffsets(viewer, map);
+    var idx = -1, i;
+    if (dir >= 0) {
+      if (cur && cur.end >= 0) {
+        for (i = 0; i < matches.length; i++) if (matches[i].start >= cur.end) { idx = i; break; }
       }
-    } catch (e) {}
-    findCountEl.textContent = idx + '/' + count;
+      if (idx < 0) idx = 0;
+    } else {
+      if (cur && cur.start >= 0) {
+        for (i = matches.length - 1; i >= 0; i--) if (matches[i].end <= cur.start) { idx = i; break; }
+      }
+      if (idx < 0) idx = matches.length - 1;
+    }
+    viewerSelectRange(viewer, map, matches[idx].start, matches[idx].end);
+    findCountEl.textContent = formatFindCount(idx, matches.length, matches.truncated);
   }
 
   // Search in the paged hex viewer: Rust scans the file's hex text and returns matches as
@@ -3612,7 +3786,7 @@
         if (idx0 < 0) idx0 = h.matches.length - 1;
       }
       h.matchIdx = idx0;
-      findCountEl.textContent = (idx0 + 1) + '/' + h.matches.length;
+      findCountEl.textContent = formatFindCount(idx0, h.matches.length, h.findCapped);
       hexScrollToLine(tab, h.matches[idx0][0], true);
       return;
     }
@@ -3668,7 +3842,7 @@
         if (idx < 0) idx = h.matches.length - 1;
       }
       h.matchIdx = idx;
-      findCountEl.textContent = (idx + 1) + '/' + h.matches.length;
+      findCountEl.textContent = formatFindCount(idx, h.matches.length, h.findCapped);
       hexScrollToLine(tab, h.matches[idx][0], true);
     });
   }
@@ -3692,11 +3866,13 @@
     return new RegExp(pattern, flags);
   }
 
-  function collectMatches(ta) {
-    var query = findInput.value;
+  function formatFindCount(idx, total, capped) {
+    return (idx + 1) + '/' + total + (capped ? '+' : '');
+  }
+
+  // Shared literal/regex matcher used by the editor and the rendered Markdown viewer.
+  function collectMatchesInText(text, query, opts) {
     if (!query) return [];
-    var text = ta.value;
-    var opts = { matchCase: optMatchCase.checked, wholeWord: optWholeWord.checked, regex: optRegex.checked };
     var re;
     try { re = buildFindRegex(query, opts); } catch (e) { return { error: tr('无效的正则表达式！') }; }
     var out = [];
@@ -3704,11 +3880,18 @@
     var m;
     while ((m = re.exec(text)) !== null) {
       if (m[0].length === 0) { re.lastIndex++; continue; }
-      if (out.length >= 50000) { truncated = true; break; }
       out.push({ start: m.index, end: m.index + m[0].length, text: m[0] });
+      if (out.length >= FIND_MAX_MATCHES) { truncated = true; break; }
     }
     out.truncated = truncated;
     return out;
+  }
+
+  function collectMatches(ta) {
+    var query = findInput.value;
+    if (!query) return [];
+    var opts = { matchCase: optMatchCase.checked, wholeWord: optWholeWord.checked, regex: optRegex.checked };
+    return collectMatchesInText(ta.value, query, opts);
   }
 
   function selectMatch(ta, m) {
@@ -3735,7 +3918,7 @@
       if (idx < 0) idx = matches.length - 1;
     }
     selectMatch(ta, matches[idx]);
-    findCountEl.textContent = (idx + 1) + '/' + matches.length;
+    findCountEl.textContent = formatFindCount(idx, matches.length, matches.truncated);
   }
 
   function computeReplacement(matchedText) {
@@ -4233,6 +4416,7 @@
   function reopenWithEncoding(tab, encId) {
     if (!tab.path) { showToast(tr('未保存的标签无法重新解码')); return; }
     confirmDiscardChanges(tab, function () {
+      releaseTabDraft(tab);
       readFileForTab(tab, encId);
       showToast(tr('已用新编码重新打开'));
     });
@@ -4293,6 +4477,7 @@
             tab.encoding = tab.savedEncoding;
             tab.lineEnding = tab.savedLineEnding;
             tab.dirty = false;
+            releaseTabDraft(tab);
             if (tab.id === state.activeId) applyTabToUi();
             renderTabs();
             showToast(tr('已还原所有更改'));
@@ -4306,7 +4491,7 @@
     var tab = activeTab();
     if (!tab) return;
     showMenu(ctxMenuEl, [
-      { label: tr('从磁盘重新加载'), action: function () { confirmDiscardChanges(tab, function () { readFileForTab(tab); }); } },
+      { label: tr('从磁盘重新加载'), action: function () { confirmDiscardChanges(tab, function () { releaseTabDraft(tab); readFileForTab(tab); }); } },
       { label: tr('忽略'), action: function () {
           if (tab.external === 'changed') tab.ignoreMtime = tab._diskMtime || 0;
           else if (tab.external === 'missing') tab.ignoreMissing = true;
@@ -4391,17 +4576,23 @@
   // ================= modals & dialogs =================
   var modalDismissible = false;
   var modalPrevFocus = null;
+  var modalPrimaryAction = null;
+  var modalCancelAction = null;
   function openModal(el, dismissible) {
     if (modalLayer.classList.contains('hidden')) modalPrevFocus = document.activeElement;
     modalLayer.innerHTML = '';
     modalLayer.appendChild(el);
     modalLayer.classList.remove('hidden');
     modalDismissible = !!dismissible;
+    modalPrimaryAction = null;
+    modalCancelAction = null;
   }
   function closeModal() {
     modalLayer.classList.add('hidden');
     modalLayer.innerHTML = '';
     modalDismissible = false;
+    modalPrimaryAction = null;
+    modalCancelAction = null;
     var prev = modalPrevFocus;
     modalPrevFocus = null;
     if (prev && prev !== document.body && prev !== document.documentElement && document.contains(prev) && prev.focus) {
@@ -4426,15 +4617,35 @@
     var t = document.createElement('div'); t.className = 'dialog-title'; t.textContent = opts.title || ''; modal.appendChild(t);
     var b = document.createElement('div'); b.className = 'dialog-body'; b.textContent = opts.body || ''; modal.appendChild(b);
     var actions = document.createElement('div'); actions.className = 'dialog-actions';
-    (opts.buttons || [{ label: tr('确定'), primary: true }]).forEach(function (btn) {
+    var defs = opts.buttons || [{ label: tr('确定'), primary: true }];
+    var primaryDef = null, cancelDef = null;
+    defs.forEach(function (btn) {
+      if (btn.primary && !primaryDef) primaryDef = btn;
+      if (btn.cancel && !cancelDef) cancelDef = btn;
+    });
+    if (!primaryDef) primaryDef = defs[0] || null;
+    if (!cancelDef) {
+      for (var ci = 0; ci < defs.length; ci++) {
+        if (/^(取消|Cancel|キャンセル)$/i.test(String(defs[ci].label || '').trim())) { cancelDef = defs[ci]; break; }
+      }
+    }
+    if (!cancelDef && defs.length === 1) cancelDef = defs[0];
+    function run(def) {
+      if (!def) { closeModal(); return; }
+      closeModal();
+      if (def.onClick) def.onClick();
+    }
+    defs.forEach(function (btn) {
       var el = document.createElement('button');
       el.className = 'btn' + (btn.primary ? ' primary' : '');
       el.textContent = btn.label;
-      el.addEventListener('click', function () { closeModal(); if (btn.onClick) btn.onClick(); });
+      el.addEventListener('click', function () { run(btn); });
       actions.appendChild(el);
     });
     modal.appendChild(actions);
     openModal(modal, false);
+    if (primaryDef) modalPrimaryAction = function () { run(primaryDef); };
+    if (cancelDef) modalCancelAction = function () { run(cancelDef); };
   }
   function showErrorDialog(title, body) { showDialog({ title: title, body: body, buttons: [{ label: tr('确定'), primary: true }] }); }
 
@@ -4541,6 +4752,17 @@
 
   function setSetting(key, value) {
     state.settings[key] = value;
+    if (key === 'opacity') {
+      if (!opacityRaf) {
+        opacityRaf = requestAnimationFrame(function () {
+          opacityRaf = 0;
+          applyOpacity(state.settings.opacity);
+        });
+      }
+      if (opacitySaveTimer) clearTimeout(opacitySaveTimer);
+      opacitySaveTimer = setTimeout(function () { opacitySaveTimer = 0; saveSettings(); }, 200);
+      return;
+    }
     saveSettings();
     if (key === 'rememberFiles' && !value) {
       try { delete storeData['rnotepad.session.v1']; } catch (e) {}
@@ -4548,6 +4770,19 @@
     }
     if (key === 'lang') { applyLanguage(); return; }
     applySettings();
+  }
+
+  function flushOpacitySave() {
+    if (opacityRaf) {
+      cancelAnimationFrame(opacityRaf);
+      opacityRaf = 0;
+      applyOpacity(state.settings.opacity);
+    }
+    if (opacitySaveTimer) {
+      clearTimeout(opacitySaveTimer);
+      opacitySaveTimer = 0;
+      saveSettings();
+    }
   }
 
   function applyUiFont() {
@@ -4562,8 +4797,13 @@
   function applySettings() {
     applyUiFont();
     applyTheme();
-    host({ cmd: 'alwaysOnTop', value: !!state.settings.alwaysOnTop });
-    applyOpacity(state.settings.opacity);
+    var aot = !!state.settings.alwaysOnTop;
+    if (aot !== lastAlwaysOnTop) {
+      lastAlwaysOnTop = aot;
+      host({ cmd: 'alwaysOnTop', value: aot });
+    }
+    var op = clamp(parseFloat(state.settings.opacity) || 1, 0.3, 1);
+    if (op !== lastOpacity) applyOpacity(op);
     var tab = activeTab();
     if (tab) {
       if (isTextLike(tab.kind)) {
@@ -4621,6 +4861,7 @@
         rout.textContent = n + (def.unit || '');
         setSetting(def.key, n / 100);
       });
+      rng.addEventListener('change', function () { if (def.key === 'opacity') flushOpacitySave(); });
       rwrap.appendChild(rng); rwrap.appendChild(rout); ctrl.appendChild(rwrap);
     } else if (def.type === 'text') {
       var txt = document.createElement('input'); txt.type = 'text'; txt.value = val || ''; txt.placeholder = def.placeholder || '';
@@ -4850,24 +5091,15 @@
   function applyUpdateNow() {
     updateState = { phase: 'applying', version: updateState.version || '', tag: updateState.tag || '', url: '', size: 0, percent: 100, code: '', detail: '' };
     refreshAboutUpdate();
-    host({ cmd: 'updateApply', session: sessionSnapshot() });
+    flushDrafts(function () { host({ cmd: 'updateApply', session: sessionSnapshot() }); });
   }
 
   function saveAllAndUpdate(tabs) {
-    var i = 0;
-    function next() {
-      if (i >= tabs.length) { applyUpdateNow(); return; }
-      var tab = tabs[i++];
-      if (tab._saving) { i--; setTimeout(next, 150); return; }
-      tab._afterSave = function () { next(); };
-      tab._afterSaveCancel = function () {
-        showToast(tr('已取消更新'));
-        updateState = { phase: 'ready', version: updateState.version || '', tag: updateState.tag || '', url: '', size: 0, percent: 100, code: '', detail: '' };
-        refreshAboutUpdate();
-      };
-      saveTab(tab);
-    }
-    next();
+    saveAllThen(tabs, applyUpdateNow, function () {
+      showToast(tr('已取消更新'));
+      updateState = { phase: 'ready', version: updateState.version || '', tag: updateState.tag || '', url: '', size: 0, percent: 100, code: '', detail: '' };
+      refreshAboutUpdate();
+    });
   }
 
   function beginUpdateInstall() {
@@ -4986,6 +5218,52 @@
   }
 
   // ================= session snapshot =================
+  var SESSION_EMBED_MAX = 200000;
+
+  function tabNeedsDraft(t) {
+    if (t._draftLoading) return true;
+    if (t.kind === 'binary' || t.bigText) return false;
+    if (t.path && !t.dirty) return false;
+    return t.text.length > SESSION_EMBED_MAX;
+  }
+
+  function ensureDraftId(t) {
+    if (!t._draftId) t._draftId = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    return t._draftId;
+  }
+
+  function releaseTabDraft(tab) {
+    if (!tab || !tab._draftId) return;
+    var id = tab._draftId;
+    tab._draftId = null;
+    tab._draftSavedText = null;
+    tab._draftLoading = false;
+    host({ cmd: 'sessionDraftDelete', id: id });
+  }
+
+  function flushDrafts(cb) {
+    var pending = [];
+    state.tabs.forEach(function (t) {
+      if (!t._draftId || t._draftLoading) return;
+      if (!tabNeedsDraft(t)) return;
+      if (t._draftSavedText === t.text) return;
+      pending.push(t);
+    });
+    if (!pending.length) { cb(); return; }
+    var left = pending.length;
+    pending.forEach(function (t) {
+      var id = t._draftId;
+      var text = t.text;
+      request('sessionDraftSave', { id: id, text: text }, function (res) {
+        if (res && res.type === 'sessionDraft' && res.ok) {
+          if (t._draftId === id) t._draftSavedText = text;
+          else host({ cmd: 'sessionDraftDelete', id: id });
+        }
+        if (--left === 0) cb();
+      });
+    });
+  }
+
   function sessionSnapshot() {
     if (!state.settings.rememberFiles) return null;
     try {
@@ -4993,10 +5271,15 @@
         active: state.tabs.findIndex(function (t) { return t.id === state.activeId; }),
         tabs: state.tabs.map(function (t) {
           var o = { path: t.path, name: t.name, kind: t.kind, encoding: t.encoding, lineEnding: t.lineEnding, zoom: t.zoom };
-          // Large dirty files are not embedded in the session snapshot (they would be
-          // re-serialised on every edit pause); they are re-read from disk on restore.
-          // Binary tabs are never embedded: unsaved hex edits are not restored from a session.
-          if (!t.path || (t.dirty && t.kind !== 'binary' && t.text.length <= 200000)) o.text = t.text;
+          // Large dirty text is kept in a per-tab draft file instead of bloating the
+          // session JSON on every debounce tick. Binary tabs are never restored from a
+          // session (unsaved hex edits stay out of session snapshots).
+          if (tabNeedsDraft(t)) {
+            o.draftId = ensureDraftId(t);
+          } else {
+            if (t._draftId) releaseTabDraft(t);
+            if (!t.path || (t.dirty && t.kind !== 'binary' && t.text.length <= SESSION_EMBED_MAX)) o.text = t.text;
+          }
           return o;
         })
       };
@@ -5005,9 +5288,51 @@
   }
   var saveSession = function () {
     var s = sessionSnapshot();
-    if (s != null) storeSet('rnotepad.session.v1', s);
+    if (s == null) return;
+    flushDrafts(function () { storeSet('rnotepad.session.v1', s); });
   };
   var scheduleSessionSave = debounce(function () { saveSession(); }, 500);
+
+  function loadDraftIntoTab(tab, draftId) {
+    if (!tab || tab._draftId !== draftId) return;
+    tab._draftLoading = true;
+    request('sessionDraftLoad', { id: draftId }, function (res) {
+      if (state.tabs.indexOf(tab) < 0) return;
+      if (tab._draftId !== draftId) return;
+      tab._draftLoading = false;
+      if (res && res.type === 'sessionDraftData' && typeof res.text === 'string') {
+        if (tab.bigText || tab.kind === 'binary') { releaseTabDraft(tab); return; }
+        tab.text = res.text;
+        tab.loaded = true;
+        tab._draftSavedText = res.text;
+        recomputeDirty(tab);
+        if (!tab.dirty) releaseTabDraft(tab);
+        if (tab.id === state.activeId) applyTabToUi(); else renderTabs();
+        scheduleSessionSave();
+      } else {
+        tab._draftId = null;
+        tab._draftSavedText = null;
+        if (!tab.loaded && !tab.path) {
+          tab.loaded = true;
+          if (tab.id === state.activeId) applyTabToUi();
+        }
+      }
+    });
+  }
+
+  function restoreDraftAsUntitled(o, draftId) {
+    var t2 = createTabObject({
+      path: null, name: o.name || 'untitled.txt', kind: o.kind || 'text', text: '',
+      encoding: o.encoding, lineEnding: o.lineEnding, zoom: o.zoom || 1, loaded: true
+    });
+    t2.restored = true;
+    t2._draftId = draftId;
+    t2._draftLoading = true;
+    state.tabs.push(t2);
+    if (!state.activeId) state.activeId = t2.id;
+    if (t2.id === state.activeId) { renderTabs(); applyTabToUi(); } else renderTabs();
+    loadDraftIntoTab(t2, draftId);
+  }
 
   function restoreSession() {
     var raw;
@@ -5017,13 +5342,28 @@
     try { data = JSON.parse(raw); } catch (e) { return false; }
     if (!data || !data.tabs || !data.tabs.length) return false;
     data.tabs.forEach(function (o) {
+      var hasDraft = !!o.draftId;
       var tab = createTabObject({
         path: o.path, name: o.name, kind: o.kind, text: o.text, encoding: o.encoding, lineEnding: o.lineEnding,
-        zoom: o.zoom || 1, loaded: o.text != null || !o.path
+        zoom: o.zoom || 1, loaded: o.text != null || (!o.path && !hasDraft)
       });
       tab.restored = true;
       state.tabs.push(tab);
-      if (o.path && o.text == null) readFileForTab(tab);
+      if (hasDraft) {
+        tab._draftId = o.draftId;
+        tab._draftLoading = true;
+        if (o.path) {
+          readFileForTab(tab, null, function (ok) {
+            if (!ok) {
+              if (state.tabs.indexOf(tab) < 0) restoreDraftAsUntitled(o, o.draftId);
+              return;
+            }
+            loadDraftIntoTab(tab, o.draftId);
+          });
+        } else {
+          loadDraftIntoTab(tab, o.draftId);
+        }
+      } else if (o.path && o.text == null) readFileForTab(tab);
     });
     var idx = data.active >= 0 && data.active < state.tabs.length ? data.active : 0;
     state.activeId = state.tabs[idx].id;
@@ -5046,8 +5386,12 @@
   // Hand the latest session snapshot to Rust with the close command so exiting needs only
   // one IPC round trip and one store write (the debounced save may still be pending).
   function closeWindowNow() {
-    var s = sessionSnapshot();
-    host({ cmd: 'closeWindow', session: s });
+    if (state._closing) return;
+    state._closing = true;
+    flushDrafts(function () {
+      var s = sessionSnapshot();
+      host({ cmd: 'closeWindow', session: s });
+    });
   }
   window.__confirmClose = function () {
     var dirtyTabs = state.tabs.filter(function (t) { return t.dirty; });
@@ -5062,16 +5406,7 @@
     });
   };
   function saveAllAndExit(tabs) {
-    var i = 0;
-    function next() {
-      if (i >= tabs.length) { closeWindowNow(); return; }
-      var tab = tabs[i++];
-      if (tab._saving) { i--; setTimeout(next, 150); return; }
-      tab._afterSave = function () { next(); };
-      tab._afterSaveCancel = function () { showToast(tr('已取消退出')); };
-      saveTab(tab);
-    }
-    next();
+    saveAllThen(tabs, closeWindowNow, function () { showToast(tr('已取消退出')); });
   }
 
   // ================= external modification polling =================
@@ -5104,7 +5439,20 @@
     var key = ev.key;
 
     if (!modalLayer.classList.contains('hidden')) {
-      if (key === 'Escape' && modalDismissible) { ev.preventDefault(); closeModal(); }
+      if (key === 'Escape') {
+        ev.preventDefault();
+        if (modalCancelAction) { var cancelAct = modalCancelAction; cancelAct(); }
+        else if (modalDismissible) closeModal();
+        return;
+      }
+      if (key === 'Enter' && modalPrimaryAction) {
+        var ae = document.activeElement;
+        if (ae && ae.tagName === 'BUTTON' && modalLayer.contains(ae)) return;
+        ev.preventDefault();
+        var primaryAct = modalPrimaryAction;
+        primaryAct();
+        return;
+      }
       return;
     }
     // Paged hex editing keys typed while nothing is focused (e.g. right after opening the

@@ -102,9 +102,15 @@ cargo build --release
 
 # 单元测试
 cargo test --bin rNotepad
+
+# 语法 / 文案 / 版本号 / 单元测试统一检查
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_all.ps1
+
+# 追加隐藏桌面回归（隔离 APPDATA，不干扰当前桌面与真实设置）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_all.ps1 -Regression
 ```
 
-发布时把 `target\release\rNotepad.exe` 复制为 `dist\rNotepad.exe`（单文件，文件名不带版本号）。
+发布时把 `target\release\rNotepad.exe` 复制为 `dist\rNotepad.exe`（单文件，文件名不带版本号）。版本号由 `python scripts\version_sync.py --set X.Y.Z` 同步到 `Cargo.toml` 与 `Cargo.lock`，并需与 `CHANGELOG.md` 顶部一致。
 
 ## 数据位置
 
@@ -113,6 +119,7 @@ cargo test --bin rNotepad
 | 设置 / 窗口状态 / 会话 | `%APPDATA%\rNotepad\store.json` |
 | WebView2 用户数据 | `%LOCALAPPDATA%\rNotepad\WebView2` |
 | 文件关联图标 | `%APPDATA%\rNotepad\icons` |
+| 大文本会话草稿（未保存内容） | `%APPDATA%\rNotepad\session_drafts` |
 
 程序目录不会产生额外文件。
 
@@ -130,6 +137,7 @@ ui/app.js        前端逻辑：标签、编辑器、预览、查找替换、设
 assets/          图标资源（主图标 rnotepad.ico、25 个文件类型图标 ext_*.ico、48×48 RGBA 窗口图标）
 dist/            发布产物目录（不纳入版本管理）
 CHANGELOG.md     更新记录
+scripts/         文案/版本检查、统一检查入口、隐藏桌面回归（scripts/regression）
 ```
 
 ## 实现要点

@@ -47,8 +47,9 @@
     s = s.replace(/`([^`\n]+)`/g, function (m, code) {
       return hold('<code>' + escapeHtml(code) + '</code>');
     });
-    // images
-    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, function (m, alt, url, title) {
+    // images (angle-bracket destinations may contain spaces; plain destinations use %20)
+    s = s.replace(/!\[([^\]]*)\]\((?:<([^>\n]+)>|([^)\s]+))(?:\s+"([^"]*)")?\)/g, function (m, alt, urlAngle, urlPlain, title) {
+      var url = urlAngle || urlPlain || '';
       var t = title ? ' title="' + escapeAttr(title) + '"' : '';
       if (!isSafeUrl(url)) return hold(escapeHtml(alt));
       if (isRemoteUrl(url)) {
@@ -57,7 +58,8 @@
       return hold('<img data-local-src="' + escapeAttr(url) + '" alt="' + escapeAttr(alt) + '"' + t + '>');
     });
     // links
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, function (m, text, url, title) {
+    s = s.replace(/\[([^\]]+)\]\((?:<([^>\n]+)>|([^)\s]+))(?:\s+"([^"]*)")?\)/g, function (m, text, urlAngle, urlPlain, title) {
+      var url = urlAngle || urlPlain || '';
       var t = title ? ' title="' + escapeAttr(title) + '"' : '';
       if (!isSafeUrl(url)) return hold(escapeHtml(text));
       return hold('<a href="' + escapeAttr(url) + '" data-href="' + escapeAttr(url) + '"' + t + '>' + renderInline(text) + '</a>');
@@ -112,7 +114,13 @@
   }
 
   function isTableSeparator(line) {
-    return /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(line);
+    if (String(line).indexOf('|') < 0) return false;
+    var cells = splitTableRow(line);
+    if (!cells.length) return false;
+    for (var i = 0; i < cells.length; i++) {
+      if (!/^:?-+:?$/.test(cells[i])) return false;
+    }
+    return true;
   }
 
   function splitTableRow(line) {
