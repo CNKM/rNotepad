@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -693,8 +694,17 @@ fn decode_bytes(bytes: &[u8], requested: &str) -> (String, String, String) {
 
 /// Bytes inspected for NUL when deciding whether a file is binary (git's heuristic).
 const BINARY_SNIFF_BYTES: usize = 8192;
-/// How many bytes of a binary file are rendered in the read-only hex view.
-const BINARY_PREVIEW_BYTES: usize = 64 * 1024;
+/// Binary files up to this size get their whole hex dump as inline text in the editor
+/// (16 KiB lines stay snappy in the textarea). Bigger binaries use the paged hex
+/// viewer (`readHex`), which reads 16-byte lines on demand so the entire file is
+/// browsable no matter how large it is — like Sublime Text's built-in binary view.
+const BINARY_INLINE_MAX_BYTES: usize = 256 * 1024;
+/// Bytes per hex line (must match the JS paged hex viewer).
+const HEX_LINE_BYTES: usize = 16;
+/// Upper bound for one `readHex` page request.
+const HEX_CHUNK_MAX_LINES: usize = 1024;
+/// Upper bound for one `findHex` result set.
+const HEX_FIND_MAX_MATCHES: usize = 50000;
 
 /// True when the file should be shown as a binary (hex) view instead of being decoded
 /// as text — a NUL byte inside the first 8 KiB, unless a text BOM says otherwise
@@ -730,6 +740,199 @@ fn hex_dump(bytes: &[u8], limit: usize) -> (String, usize) {
         }
     }
     (out, shown)
+}
+
+/// Sniffs a file without loading it: reads at most the first 8 KiB and returns
+/// `Some(size)` when it looks binary, `None` when it should be decoded as text.
+fn sniff_binary_file(path: &Path) -> std::io::Result<Option<u64>> {
+    let mut f = fs::File::open(path)?;
+    let mut head = vec![0u8; BINARY_SNIFF_BYTES];
+    let mut got = 0usize;
+    while got < head.len() {
+        let n = f.read(&mut head[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    head.truncate(got);
+    if !is_binary_bytes(&head) {
+        return Ok(None);
+    }
+    Ok(Some(f.metadata()?.len()))
+}
+
+/// Reads `count` hex lines (16 bytes each) starting at `start_line` straight from disk.
+/// Used by the paged hex viewer for binaries too large for inline text.
+fn read_hex_lines(path: &Path, start_line: usize, count: usize) -> std::io::Result<Vec<String>> {
+    let count = count.min(HEX_CHUNK_MAX_LINES);
+    let offset = (start_line as u64).saturating_mul(HEX_LINE_BYTES as u64);
+    let mut f = fs::File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; count * HEX_LINE_BYTES];
+    let mut got = 0usize;
+    while got < buf.len() {
+        let n = f.read(&mut buf[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    buf.truncate(got);
+    let (hex, _) = hex_dump(&buf, usize::MAX);
+    if hex.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(hex.split('\n').map(|s| s.to_string()).collect())
+}
+
+/// Searches the displayed hex text of a binary file for a literal query, line by line
+/// (matches never span lines). Returns `(line, col, len)` triples, capped at
+/// `HEX_FIND_MAX_MATCHES`.
+fn find_hex_lines(
+    path: &Path,
+    query: &str,
+    match_case: bool,
+    whole_word: bool,
+) -> std::io::Result<Vec<(usize, usize, usize)>> {
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    if query.is_empty() {
+        return Ok(out);
+    }
+    let needle = if match_case {
+        query.to_string()
+    } else {
+        query.to_ascii_lowercase()
+    };
+    let word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut f = fs::File::open(path)?;
+    let chunk_bytes = 64 * 1024;
+    let mut buf = vec![0u8; chunk_bytes];
+    let mut line_base = 0usize;
+    loop {
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = f.read(&mut buf[got..])?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got == 0 {
+            break;
+        }
+        let (hex, shown) = hex_dump(&buf[..got], usize::MAX);
+        for (li, line) in hex.split('\n').enumerate() {
+            let hay = if match_case {
+                Cow::Borrowed(line)
+            } else {
+                Cow::Owned(line.to_ascii_lowercase())
+            };
+            let bytes = line.as_bytes();
+            let mut from = 0usize;
+            while from <= hay.len() {
+                let Some(pos) = hay[from..].find(&needle) else {
+                    break;
+                };
+                let col = from + pos;
+                let end = col + needle.len();
+                let ok = !whole_word
+                    || ((col == 0 || !word_byte(bytes[col - 1]))
+                        && (end >= bytes.len() || !word_byte(bytes[end])));
+                if ok {
+                    out.push((line_base + li, col, needle.len()));
+                    if out.len() >= HEX_FIND_MAX_MATCHES {
+                        return Ok(out);
+                    }
+                }
+                from = col + 1;
+            }
+        }
+        line_base += shown.div_ceil(HEX_LINE_BYTES);
+        if got < buf.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Builds the `readFile` reply: decoded text, inline hex for small binaries, or a
+/// descriptor for the paged hex viewer when the binary is bigger than the inline limit.
+fn read_file_response(path: &Path, path_str: &str, enc: &str, sniff: bool, req_id: &Value) -> Value {
+    if sniff {
+        match sniff_binary_file(path) {
+            Ok(Some(size)) => {
+                let mtime = mtime_ms(path).unwrap_or(0);
+                if size <= BINARY_INLINE_MAX_BYTES as u64 {
+                    return match fs::read(path) {
+                        Ok(bytes) => {
+                            let (hex, shown) = hex_dump(&bytes, usize::MAX);
+                            json!({
+                                "type": "fileData",
+                                "reqId": req_id,
+                                "path": path_str,
+                                "content": hex,
+                                "encoding": "binary",
+                                "lineEnding": "lf",
+                                "mtime": mtime,
+                                "binary": true,
+                                "size": bytes.len(),
+                                "shown": shown
+                            })
+                        }
+                        Err(e) => json!({
+                            "type": "fileError",
+                            "reqId": req_id,
+                            "path": path_str,
+                            "error": format!("{}", e)
+                        }),
+                    };
+                }
+                return json!({
+                    "type": "fileData",
+                    "reqId": req_id,
+                    "path": path_str,
+                    "content": "",
+                    "encoding": "binary",
+                    "lineEnding": "lf",
+                    "mtime": mtime,
+                    "binary": true,
+                    "big": true,
+                    "size": size,
+                    "lines": (size as usize).div_ceil(HEX_LINE_BYTES)
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return json!({
+                    "type": "fileError",
+                    "reqId": req_id,
+                    "path": path_str,
+                    "error": format!("{}", e)
+                });
+            }
+        }
+    }
+    match fs::read(path) {
+        Ok(bytes) => {
+            let (content, encoding, line_ending) = decode_bytes(&bytes, enc);
+            json!({
+                "type": "fileData",
+                "reqId": req_id,
+                "path": path_str,
+                "content": content,
+                "encoding": encoding,
+                "lineEnding": line_ending,
+                "mtime": mtime_ms(path).unwrap_or(0)
+            })
+        }
+        Err(e) => json!({
+            "type": "fileError",
+            "reqId": req_id,
+            "path": path_str,
+            "error": format!("{}", e)
+        }),
+    }
 }
 
 fn encode_text(text: &str, encoding: &str, eol: &str) -> Vec<u8> {
@@ -2166,46 +2369,56 @@ fn main() -> wry::Result<()> {
                     // An explicit encoding pick ("reopen with encoding") always decodes as text.
                     let sniff = payload.get("binaryCheck").and_then(|x| x.as_bool()).unwrap_or(true);
                     let path = PathBuf::from(&path_str);
-                    match fs::read(&path) {
-                        Ok(bytes) => {
-                            if sniff && is_binary_bytes(&bytes) {
-                                let (hex, shown) = hex_dump(&bytes, BINARY_PREVIEW_BYTES);
-                                send_to_js(
-                                    &ipc_slot,
-                                    &json!({
-                                        "type": "fileData",
-                                        "reqId": req_id,
-                                        "path": path_str,
-                                        "content": hex,
-                                        "encoding": "binary",
-                                        "lineEnding": "lf",
-                                        "mtime": mtime_ms(&path).unwrap_or(0),
-                                        "binary": true,
-                                        "size": bytes.len(),
-                                        "shown": shown
-                                    }),
-                                );
-                            } else {
-                                let (content, encoding, line_ending) = decode_bytes(&bytes, &enc);
-                                send_to_js(
-                                    &ipc_slot,
-                                    &json!({
-                                        "type": "fileData",
-                                        "reqId": req_id,
-                                        "path": path_str,
-                                        "content": content,
-                                        "encoding": encoding,
-                                        "lineEnding": line_ending,
-                                        "mtime": mtime_ms(&path).unwrap_or(0)
-                                    }),
-                                );
-                            }
+                    let msg = read_file_response(&path, &path_str, &enc, sniff, &req_id);
+                    send_to_js(&ipc_slot, &msg);
+                }
+                "readHex" => {
+                    let path_str = payload.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let start_line = payload.get("startLine").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    let count = payload.get("count").and_then(|x| x.as_u64()).unwrap_or(128) as usize;
+                    let msg = match read_hex_lines(Path::new(&path_str), start_line, count) {
+                        Ok(lines) => json!({
+                            "type": "hexData",
+                            "reqId": req_id,
+                            "path": path_str,
+                            "startLine": start_line,
+                            "lines": lines
+                        }),
+                        Err(e) => json!({
+                            "type": "hexError",
+                            "reqId": req_id,
+                            "path": path_str,
+                            "error": format!("{}", e)
+                        }),
+                    };
+                    send_to_js(&ipc_slot, &msg);
+                }
+                "findHex" => {
+                    let path_str = payload.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let query = payload.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let match_case = payload.get("matchCase").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let whole_word = payload.get("wholeWord").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let msg = match find_hex_lines(Path::new(&path_str), &query, match_case, whole_word) {
+                        Ok(matches) => {
+                            let arr: Vec<Value> = matches
+                                .iter()
+                                .map(|(line, col, len)| json!([line, col, len]))
+                                .collect();
+                            json!({
+                                "type": "hexMatches",
+                                "reqId": req_id,
+                                "path": path_str,
+                                "matches": arr
+                            })
                         }
-                        Err(e) => send_to_js(
-                            &ipc_slot,
-                            &json!({"type": "fileError", "reqId": req_id, "path": path_str, "error": format!("{}", e)}),
-                        ),
-                    }
+                        Err(e) => json!({
+                            "type": "hexError",
+                            "reqId": req_id,
+                            "path": path_str,
+                            "error": format!("{}", e)
+                        }),
+                    };
+                    send_to_js(&ipc_slot, &msg);
                 }
                 "save" | "saveAs" => {
                     let content = payload.get("content").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -2588,6 +2801,7 @@ fn main() -> wry::Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::assoc;
+    use serde_json::json;
 
     // Keep in sync with ASSOC_EXTS in ui/app.js.
     const UI_EXTS: [&str; 28] = [
@@ -2668,6 +2882,60 @@ mod tests {
         let (small, shown2) = super::hex_dump(&bytes, 8);
         assert_eq!(shown2, 8);
         assert_eq!(small, "0001 0203 0405 0607");
+    }
+
+    #[test]
+    fn paged_hex_viewer_reads_and_searches_the_whole_file() {
+        let bytes: Vec<u8> = (0u8..=255).collect();
+        let p = std::env::temp_dir().join(format!("rnotepad_hex_test_{}.bin", std::process::id()));
+        std::fs::write(&p, &bytes).unwrap();
+        // 256 bytes = 16 hex lines; pages agree with the inline dump line by line.
+        let first4 = super::read_hex_lines(&p, 0, 4).unwrap();
+        assert_eq!(first4.len(), 4);
+        assert_eq!(first4[0], "0001 0203 0405 0607 0809 0a0b 0c0d 0e0f");
+        assert_eq!(first4[3], "3031 3233 3435 3637 3839 3a3b 3c3d 3e3f");
+        let tail = super::read_hex_lines(&p, 14, 10).unwrap();
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[1], "f0f1 f2f3 f4f5 f6f7 f8f9 fafb fcfd feff");
+        assert!(super::read_hex_lines(&p, 100, 4).unwrap().is_empty());
+        let (full, _) = super::hex_dump(&bytes, usize::MAX);
+        let joined = (0..16)
+            .flat_map(|s| super::read_hex_lines(&p, s, 1).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(joined, full);
+        // Literal search over the hex text, with case and whole-word handling.
+        assert_eq!(super::find_hex_lines(&p, "feff", false, false).unwrap(), vec![(15, 35, 4)]);
+        assert!(super::find_hex_lines(&p, "FEFF", true, false).unwrap().is_empty());
+        assert_eq!(super::find_hex_lines(&p, "0001", false, true).unwrap(), vec![(0, 0, 4)]);
+        assert!(super::find_hex_lines(&p, "000", false, true).unwrap().is_empty());
+        // Sniffing + response: small binaries stay inline and show the full dump.
+        assert_eq!(super::sniff_binary_file(&p).unwrap(), Some(256));
+        let rid = json!("r1");
+        let v = super::read_file_response(&p, &p.to_string_lossy(), "auto", true, &rid);
+        assert_eq!(v["binary"], true);
+        assert!(v.get("big").is_none());
+        assert_eq!(v["content"].as_str().unwrap(), full);
+        // Big binaries switch to the paged viewer and never ship their bytes inline.
+        let mut big = vec![0u8; super::BINARY_INLINE_MAX_BYTES + 1];
+        big[0] = 0x4d;
+        let bp = std::env::temp_dir().join(format!("rnotepad_hex_big_{}.bin", std::process::id()));
+        std::fs::write(&bp, &big).unwrap();
+        let v2 = super::read_file_response(&bp, &bp.to_string_lossy(), "auto", true, &rid);
+        assert_eq!(v2["big"], true);
+        assert_eq!(v2["content"], "");
+        assert_eq!(v2["size"].as_u64(), Some(big.len() as u64));
+        assert_eq!(
+            v2["lines"].as_u64(),
+            Some((big.len() as u64).div_ceil(super::HEX_LINE_BYTES as u64))
+        );
+        let last = super::read_hex_lines(&bp, (v2["lines"].as_u64().unwrap() - 1) as usize, 4).unwrap();
+        assert_eq!(last.len(), 1);
+        // An explicit encoding pick skips the binary sniff entirely.
+        let v3 = super::read_file_response(&bp, &bp.to_string_lossy(), "auto", false, &rid);
+        assert!(v3.get("binary").is_none());
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&bp);
     }
 
     #[test]

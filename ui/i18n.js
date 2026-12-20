@@ -55,6 +55,7 @@ window.__i18n = {
     '分屏编辑': 'Split edit',
     '就地编辑': 'In-place edit',
     '已复制当前行': 'Copied current line',
+    '复制当前行': 'Copy current line',
     '空 Markdown 文档 · 右键进入编辑（F2 就地编辑 / F3 分屏编辑）': 'Empty Markdown document · right-click to edit (F2 in-place / F3 split)',
     'HTML 文档为空': 'Empty HTML document',
     '本文档没有大纲': 'No outline for this document',
@@ -269,6 +270,7 @@ window.__i18n = {
     '二进制': 'Binary',
     '二进制文件，只读': 'Binary file, read-only',
     '二进制文件仅供查看，无法保存': 'Binary files are view-only and cannot be saved',
+    '二进制视图不支持替换': 'Replace is not available in the binary view',
     '… 仅显示前 {0}，文件共 {1}': '… showing the first {0} of {1}'
   },
   ja: {
@@ -324,6 +326,7 @@ window.__i18n = {
     '分屏编辑': '分割編集',
     '就地编辑': 'インライン編集',
     '已复制当前行': '現在の行をコピーしました',
+    '复制当前行': '現在の行をコピー',
     '空 Markdown 文档 · 右键进入编辑（F2 就地编辑 / F3 分屏编辑）': '空の Markdown ドキュメント · 右クリックで編集 (F2 インライン編集 / F3 分割編集)',
     'HTML 文档为空': 'HTML ドキュメントが空です',
     '本文档没有大纲': 'このドキュメントにはアウトラインがありません',
@@ -538,6 +541,7 @@ window.__i18n = {
     '二进制': 'バイナリ',
     '二进制文件，只读': 'バイナリファイル（閲覧専用）',
     '二进制文件仅供查看，无法保存': 'バイナリファイルは閲覧専用のため保存できません',
+    '二进制视图不支持替换': 'バイナリビューでは置換できません',
     '… 仅显示前 {0}，文件共 {1}': '… 先頭 {0} のみ表示（全 {1}）'
   }
 };

@@ -10,6 +10,9 @@
   function isRichKind(k) { return k === 'md' || k === 'html'; }
   // Kinds edited/displayed in the plain textarea (binary = read-only hex view).
   function isTextLike(k) { return k === 'text' || k === 'binary'; }
+  // Big binaries (over the inline limit) use the paged hex viewer instead of the textarea,
+  // so the whole file is browsable without loading a giant hex string into the DOM.
+  function isHexTab(tab) { return !!(tab && tab.kind === 'binary' && tab.big); }
   function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
   function debounce(fn, ms) { var t; return function () { var args = arguments, self = this; clearTimeout(t); t = setTimeout(function () { fn.apply(self, args); }, ms); }; }
   function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
@@ -29,6 +32,10 @@
   var editorWrap = $('editorWrap');
   var currentLineEl = $('currentLine');
   var textEditor = $('textEditor');
+  var hexWrap = $('hexWrap');
+  var hexScroll = $('hexScroll');
+  var hexSizer = $('hexSizer');
+  var hexRows = $('hexRows');
   var hlLayer = $('hlLayer');
   var hlSourceLayer = $('hlSourceLayer');
   var mdSourcePane = $('mdSourcePane');
@@ -278,7 +285,7 @@
       savedLineEnding: opts.lineEnding || s.lineEnding || 'crlf',
       dirty: false, mtime: opts.mtime || 0, mode: 'viewer', zoom: opts.zoom || 1,
       scrollTop: 0, caret: 0, loaded: opts.loaded != null ? opts.loaded : !path,
-      external: null, rtl: false
+      external: null, rtl: false, big: false, hex: null
     };
   }
 
@@ -341,8 +348,13 @@
     var tab = activeTab();
     if (!tab) return;
     if (isTextLike(tab.kind)) {
-      tab.caret = textEditor.selectionStart;
-      tab.scrollTop = textEditor.scrollTop;
+      if (tab.big) {
+        tab.caret = 0;
+        tab.scrollTop = hexScroll.scrollTop;
+      } else {
+        tab.caret = textEditor.selectionStart;
+        tab.scrollTop = textEditor.scrollTop;
+      }
     } else {
       tab.scrollTop = viewerEl.scrollTop;
     }
@@ -400,17 +412,27 @@
     request('readFile', { path: tab.path, encoding: enc, binaryCheck: !explicitEnc }, function (res) {
       tab.loading = false;
       if (res.type === 'fileData') {
+        if (!!res.big !== !!tab.big) tab.scrollTop = 0;
         tab.text = res.content;
         tab.savedText = res.content;
         tab.encoding = res.encoding; tab.savedEncoding = res.encoding;
         tab.lineEnding = res.lineEnding; tab.savedLineEnding = res.lineEnding;
         tab.mtime = res.mtime; tab.dirty = false; tab.external = null; tab.loaded = true;
+        tab.big = false; tab.hex = null;
         if (res.binary) {
           tab.kind = 'binary';
           tab.mode = 'viewer';
           tab.binarySize = res.size || 0;
           tab.binaryShown = res.shown || 0;
-          if (tab.binarySize > tab.binaryShown) {
+          if (res.big) {
+            // Big binary: only a descriptor is sent; lines are fetched on demand.
+            tab.big = true;
+            tab.hex = {
+              size: res.size || 0, lines: res.lines || Math.ceil((res.size || 0) / 16),
+              lh: 0, scale: 1, bufStart: -1, bufLines: null, pending: null,
+              first: -1, last: -1, selLine: 0, matches: null, matchMap: null, matchIdx: -1, findKey: ''
+            };
+          } else if (tab.binarySize > tab.binaryShown) {
             tab.text += '\n' + trf('… 仅显示前 {0}，文件共 {1}', fmtBytes(tab.binaryShown), fmtBytes(tab.binarySize));
             tab.savedText = tab.text;
           }
@@ -616,7 +638,9 @@
     stEol.textContent = isBin ? '' : eolLabel(tab.lineEnding);
     stEol.classList.toggle('hidden', isBin);
     stZoom.textContent = Math.round(tab.zoom * 100) + '%';
-    if (isTextLike(tab.kind)) {
+    if (tab.big) {
+      stLnCol.textContent = 'Ln ' + (((tab.hex && tab.hex.selLine) || 0) + 1) + ', Col 1';
+    } else if (isTextLike(tab.kind)) {
       var lc = lineColAt(tab.text, textEditor.selectionStart);
       var sel = textEditor.selectionEnd - textEditor.selectionStart;
       stLnCol.textContent = 'Ln ' + lc.line + ', Col ' + lc.col + (sel > 0 ? trf(' ({0} 已选)', sel) : '');
@@ -666,6 +690,8 @@
       sidebarEl.classList.add('hidden');
       viewerEl.classList.add('hidden');
       textEditorPane.classList.add('hidden');
+      hexWrap.classList.add('hidden');
+      editorWrap.classList.remove('hidden');
       mdSourcePane.classList.add('hidden');
       splitterEl.classList.add('hidden');
       modeBadgeEl.classList.add('hidden');
@@ -685,6 +711,9 @@
       splitterEl.classList.add('hidden');
       textEditorPane.classList.remove('hidden');
       modeBadgeEl.classList.add('hidden');
+      var bigHex = isHexTab(tab);
+      editorWrap.classList.toggle('hidden', bigHex);
+      hexWrap.classList.toggle('hidden', !bigHex);
       loadEditorForTab(tab);
     }
     updateStatusBar();
@@ -751,10 +780,12 @@
     measureMirror.style.fontStyle = s.fontStyle;
     measureMirror.style.lineHeight = lh + 'px';
     if (!s.lineHighlighter) currentLineEl.classList.add('hidden');
+    if (tab.big) applyHexStyle(tab);
     scheduleTextHl();
   }
 
   function loadEditorForTab(tab) {
+    if (tab.big) { loadHexForTab(tab); return; }
     if (textEditor.value !== tab.text) { textEditor.value = tab.text; if (HL) HL.resetCache(); }
     applyEditorStyle(tab);
     editorMetrics.heights = null;
@@ -768,6 +799,241 @@
     updateStatusBar();
     updateTitle();
   }
+
+  // ================= paged hex viewer (big binaries) =================
+  // The whole file is browsable: rows are rendered for the visible window only and hex
+  // lines are fetched from Rust in small pages (readHex), so even huge binaries open
+  // instantly and scroll smoothly — the same approach as Sublime Text's binary view.
+  var HEX_PAD_TOP = 10, HEX_PAD_BOTTOM = 60;
+
+  // Blink clamps element heights to 33,554,432 device pixels; keep the sizer safely
+  // below that for the current devicePixelRatio so it is never silently truncated.
+  function hexMaxScrollPx() {
+    var dpr = window.devicePixelRatio || 1;
+    var cap = Math.floor(33554432 / dpr * 0.8);
+    return Math.max(1000000, Math.min(24000000, cap));
+  }
+
+  function loadHexForTab(tab) {
+    var h = tab.hex;
+    if (!h) return;
+    hexRows.innerHTML = '';
+    hexScroll.scrollTop = 0;
+    h.pending = null;
+    h.first = -1; h.last = -1;
+    applyEditorStyle(tab);
+    hexScroll.scrollTop = tab.scrollTop || 0;
+    renderHexWindow(tab, true);
+    updateGutter();
+    updateCurrentLine();
+    updateStatusBar();
+    updateTitle();
+  }
+
+  function applyHexStyle(tab) {
+    var h = tab.hex;
+    if (!h) return;
+    var s = state.settings;
+    var size = Math.max(8, Math.round(s.fontSize * tab.zoom * 10) / 10);
+    var lh = Math.round(size * 1.6);
+    var oldLh = h.lh || 0;
+    var oldScale = h.scale || 1;
+    var keepLine = oldLh > 0 ? Math.max(0, (hexScroll.scrollTop * oldScale - HEX_PAD_TOP) / oldLh) : 0;
+    hexScroll.style.fontFamily = fontStack(s.fontFamily);
+    hexScroll.style.fontSize = size + 'px';
+    hexScroll.style.lineHeight = lh + 'px';
+    h.lh = lh;
+    hexRelayout(tab);
+    if (oldLh > 0) {
+      var maxTop = Math.max(0, hexScroll.scrollHeight - hexScroll.clientHeight);
+      hexScroll.scrollTop = Math.min(maxTop, Math.max(0, (HEX_PAD_TOP + keepLine * lh) / (h.scale || 1)));
+    }
+    h.first = -1; h.last = -1;
+    if (tab.id === state.activeId && !hexWrap.classList.contains('hidden')) renderHexWindow(tab, true);
+  }
+
+  // Sizes the scroll sizer. Files whose full line height exceeds the browser's maximum
+  // element height get a proportionally compressed scrollbar (like Sublime's), while the
+  // visible window always covers a full viewport of real lines.
+  function hexRelayout(tab) {
+    var h = tab.hex;
+    if (!h || !h.lh) return;
+    var viewH = Math.max(1, hexScroll.clientHeight);
+    var contentH = HEX_PAD_TOP + h.lines * h.lh + HEX_PAD_BOTTOM;
+    var maxPx = hexMaxScrollPx();
+    var scale = 1, sizerH = contentH;
+    if (contentH > maxPx) {
+      var maxV = Math.max(1, contentH - viewH);
+      var maxS = Math.max(1, maxPx - viewH);
+      scale = maxV / maxS;
+      sizerH = maxPx;
+    }
+    h.scale = scale;
+    hexSizer.style.height = sizerH + 'px';
+  }
+
+  function hexBufferCovers(h, first, last) {
+    return !!(h.bufLines && first >= h.bufStart && last < h.bufStart + h.bufLines.length);
+  }
+
+  function hexEnsure(tab, first, last) {
+    var h = tab.hex;
+    if (hexBufferCovers(h, first, last)) return true;
+    if (h.pending && first >= h.pending.start && last < h.pending.start + h.pending.count) return false;
+    var reqStart = Math.max(0, first - 40);
+    var count = Math.min(h.lines - reqStart, (last - first + 1) + 80);
+    if (count < 1) return true;
+    var rid = request('readHex', { path: tab.path, startLine: reqStart, count: count }, function (res) {
+      if (h.pending && h.pending.id === rid) h.pending = null;
+      if (res.type === 'hexData' && res.path === tab.path) {
+        h.bufStart = res.startLine;
+        h.bufLines = res.lines || [];
+        h.first = -1; h.last = -1;
+        if (tab.id === state.activeId) renderHexWindow(tab, true);
+      } else if (res.type === 'hexError') {
+        showToast(res.error || tr('文件打开错误'), 'err');
+      }
+    });
+    h.pending = { id: rid, start: reqStart, count: count };
+    return false;
+  }
+
+  function hexRowHtml(tab, lineIdx, text) {
+    var lh = tab.hex.lh;
+    return '<div class="hex-row" data-line="' + lineIdx + '" style="height:' + lh + 'px;line-height:' + lh + 'px">' + text + '</div>';
+  }
+
+  function updateHexRowStates(tab) {
+    var h = tab && tab.hex;
+    if (!h) return;
+    var s = state.settings;
+    var curLine = (h.matches && h.matchIdx >= 0 && h.matches[h.matchIdx]) ? h.matches[h.matchIdx][0] : -1;
+    var rows = hexRows.children;
+    for (var i = 0; i < rows.length; i++) {
+      var ln = parseInt(rows[i].getAttribute('data-line'), 10);
+      rows[i].classList.toggle('current', !!s.lineHighlighter && ln === h.selLine);
+      rows[i].classList.toggle('hit', !!(h.matchMap && h.matchMap[ln]));
+      rows[i].classList.toggle('hit-cur', ln === curLine);
+    }
+  }
+
+  function renderHexWindow(tab, force) {
+    tab = tab || activeTab();
+    if (!tab || !tab.big || tab.id !== state.activeId) return;
+    var h = tab.hex;
+    if (!h || !h.lh) return;
+    var lh = h.lh, sc = hexScroll;
+    var viewH = Math.max(1, sc.clientHeight);
+    var virtualTop = sc.scrollTop * (h.scale || 1);
+    var vFirst = Math.max(0, Math.floor((virtualTop - HEX_PAD_TOP) / lh));
+    var vLast = Math.min(h.lines - 1, Math.floor((virtualTop - HEX_PAD_TOP + viewH) / lh));
+    if (vLast < vFirst) vLast = vFirst;
+    hexEnsure(tab, vFirst, vLast);
+    if (force || h.first < 0 || vFirst < h.first || vLast > h.last) {
+      var first = Math.max(0, vFirst - 8);
+      var last = Math.min(h.lines - 1, vLast + 8);
+      var html = [];
+      if (h.bufLines) {
+        var bs = h.bufStart, be = bs + h.bufLines.length - 1;
+        var s0 = Math.max(first, bs), s1 = Math.min(last, be);
+        for (var i = s0; i <= s1; i++) html.push(hexRowHtml(tab, i, h.bufLines[i - bs]));
+      }
+      hexRows.innerHTML = html.join('');
+      h.first = first; h.last = last;
+      updateHexRowStates(tab);
+    }
+    hexRows.style.top = (sc.scrollTop + HEX_PAD_TOP + h.first * lh - virtualTop) + 'px';
+  }
+
+  // Scrolls the paged hex view so `line` sits about a third from the top.
+  function hexScrollToLine(tab, line, select) {
+    var h = tab && tab.hex;
+    if (!h) return;
+    if (select) h.selLine = line;
+    var lh = h.lh || editorMetrics.lineHeight;
+    var viewH = Math.max(1, hexScroll.clientHeight);
+    var want = Math.max(0, HEX_PAD_TOP + line * lh - Math.floor(viewH / 3));
+    hexScroll.scrollTop = want / (h.scale || 1);
+    renderHexWindow(tab, true);
+    updateGutter();
+    updateCurrentLine();
+    updateStatusBar();
+  }
+
+  hexScroll.addEventListener('scroll', function () {
+    var tab = activeTab();
+    if (!tab || !tab.big) return;
+    syncGutterScroll();
+    if (gutterVirtual) renderGutterWindow();
+    renderHexWindow();
+    tab.scrollTop = hexScroll.scrollTop;
+  });
+
+  // When the scrollbar is compressed (huge files), keep wheel steps in real pixels.
+  hexScroll.addEventListener('wheel', function (ev) {
+    var tab = activeTab();
+    if (!tab || !tab.big || !tab.hex || (tab.hex.scale || 1) <= 1) return;
+    ev.preventDefault();
+    var h = tab.hex;
+    var d = ev.deltaY;
+    if (ev.deltaMode === 1) d *= h.lh; else if (ev.deltaMode === 2) d *= hexScroll.clientHeight;
+    hexScroll.scrollTop += d / h.scale;
+  }, { passive: false });
+
+  hexScroll.addEventListener('keydown', function (ev) {
+    var tab = activeTab();
+    if (!tab || !tab.big || !tab.hex) return;
+    var h = tab.hex;
+    if (ev.ctrlKey || ev.metaKey) {
+      if ((ev.key === 'a' || ev.key === 'A') && !ev.altKey) {
+        ev.preventDefault();
+        try {
+          var r = document.createRange();
+          r.selectNodeContents(hexRows);
+          var sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(r);
+        } catch (e) {}
+        return;
+      }
+      if ((ev.key === 'c' || ev.key === 'C') && !ev.altKey) {
+        var selected = '';
+        try { selected = String(window.getSelection() || ''); } catch (e) {}
+        if (!selected) {
+          ev.preventDefault();
+          copyHexLine(tab, h.selLine || 0);
+        }
+        return;
+      }
+      return;
+    }
+    if (ev.altKey) return;
+    var page = Math.max(h.lh, hexScroll.clientHeight - h.lh);
+    var d = 0;
+    if (ev.key === 'ArrowDown') d = h.lh;
+    else if (ev.key === 'ArrowUp') d = -h.lh;
+    else if (ev.key === 'PageDown') d = page;
+    else if (ev.key === 'PageUp') d = -page;
+    else if (ev.key === ' ' && !ev.shiftKey) d = page;
+    else if (ev.key === ' ' && ev.shiftKey) d = -page;
+    else if (ev.key === 'Home') { ev.preventDefault(); hexScroll.scrollTop = 0; return; }
+    else if (ev.key === 'End') { ev.preventDefault(); hexScroll.scrollTop = hexScroll.scrollHeight; return; }
+    else return;
+    ev.preventDefault();
+    hexScroll.scrollTop += d / (h.scale || 1);
+  });
+
+  hexRows.addEventListener('mousedown', function (ev) {
+    var tab = activeTab();
+    if (!tab || !tab.big || !tab.hex) return;
+    var row = ev.target && ev.target.closest ? ev.target.closest('.hex-row') : null;
+    if (!row) return;
+    var ln = parseInt(row.getAttribute('data-line'), 10);
+    if (isNaN(ln)) return;
+    tab.hex.selLine = ln;
+    updateCurrentLine();
+    updateStatusBar();
+  });
 
   function scheduleGutterUpdate() {
     clearTimeout(gutterTimer);
@@ -797,14 +1063,27 @@
   var gutterVirtual = false;
   var gutterWinFirst = -1;
 
+  function gutterLineCount(tab) {
+    return tab.big && tab.hex ? tab.hex.lines : getLineStarts(tab.text).length;
+  }
+  function gutterScroller() {
+    var tab = activeTab();
+    return tab && tab.big ? hexScroll : textEditor;
+  }
+  // Scroll offset in line space: the paged hex view may compress its scrollbar.
+  function gutterVirtualTop() {
+    var tab = activeTab();
+    if (tab && tab.big && tab.hex) return hexScroll.scrollTop * (tab.hex.scale || 1);
+    return textEditor.scrollTop;
+  }
+
   function updateGutter() {
     var tab = activeTab();
     if (!tab || !isTextLike(tab.kind)) return;
     var s = state.settings;
     if (!s.lineNumbers) return;
     var text = tab.text;
-    var starts = getLineStarts(text);
-    var n = starts.length;
+    var n = gutterLineCount(tab);
     var lh = editorMetrics.lineHeight;
     if (n > 3000) {
       // Large file: only the visible line numbers are rendered (keeps typing and
@@ -844,23 +1123,24 @@
   function renderGutterWindow() {
     var tab = activeTab();
     if (!tab || !isTextLike(tab.kind)) return;
-    var n = getLineStarts(tab.text).length;
+    var sc = gutterScroller();
+    var n = gutterLineCount(tab);
     var lh = editorMetrics.lineHeight;
-    var first = Math.max(0, Math.floor((textEditor.scrollTop - editorMetrics.padTop) / lh) - 4);
+    var first = Math.max(0, Math.floor((gutterVirtualTop() - editorMetrics.padTop) / lh) - 4);
     if (first === gutterWinFirst && lineGutterInner.children.length) return;
     gutterWinFirst = first;
-    var count = Math.ceil(textEditor.clientHeight / lh) + 8;
+    var count = Math.ceil(sc.clientHeight / lh) + 8;
     var last = Math.min(n - 1, first + count);
     var parts = [];
     if (first > 0) parts.push('<div style="height:' + (first * lh) + 'px"></div>');
     for (var a = first; a <= last; a++) parts.push('<div class="ln" data-line="' + a + '" style="height:' + lh + 'px;line-height:' + lh + 'px">' + (a + 1) + '</div>');
-    if (last < n - 1) parts.push('<div style="height:' + ((n - 1 - last) * lh) + 'px"></div>');
+    if (last < n - 1 && !tab.big) parts.push('<div style="height:' + ((n - 1 - last) * lh) + 'px"></div>');
     lineGutterInner.innerHTML = parts.join('');
     updateCurrentLine();
   }
 
   function syncGutterScroll() {
-    lineGutterInner.style.transform = 'translateY(' + (editorMetrics.padTop - textEditor.scrollTop) + 'px)';
+    lineGutterInner.style.transform = 'translateY(' + (editorMetrics.padTop - gutterVirtualTop()) + 'px)';
   }
 
   // ================= syntax highlighting overlay =================
@@ -1035,6 +1315,18 @@
 
   function updateCurrentLine() {
     var s = state.settings, tab = activeTab();
+    if (tab && tab.big) {
+      currentLineEl.classList.add('hidden');
+      var prevCur0 = lineGutterInner.querySelector('.ln.current');
+      if (prevCur0) prevCur0.classList.remove('current');
+      if (s.lineHighlighter) {
+        var sel0 = (tab.hex && tab.hex.selLine) || 0;
+        var cur0 = lineGutterInner.querySelector('.ln[data-line="' + sel0 + '"]');
+        if (cur0) cur0.classList.add('current');
+      }
+      updateHexRowStates(tab);
+      return;
+    }
     if (!tab || !isTextLike(tab.kind) || !s.lineHighlighter) {
       currentLineEl.classList.add('hidden');
       var prevCur = lineGutterInner.querySelector('.ln.current');
@@ -1659,7 +1951,7 @@
   function getFindTextarea() {
     var tab = activeTab();
     if (!tab) return null;
-    if (isTextLike(tab.kind)) return textEditor;
+    if (isTextLike(tab.kind) && !tab.big) return textEditor;
     if (isRichKind(tab.kind) && tab.mode === 'split') return sourceEditorEl;
     return null;
   }
@@ -1669,10 +1961,17 @@
     return !!(tab && tab.kind === 'md' && tab.mode === 'viewer');
   }
 
+  function hexFindActive() {
+    var tab = activeTab();
+    return !!(tab && tab.big && tab.hex);
+  }
+
   function openFindBar(replace) {
     var ta = getFindTextarea();
-    var viewerMode = !ta && viewerFindActive();
-    if (!ta && !viewerMode) { showToast(tr('当前视图不支持查找')); return; }
+    var hexMode = !ta && hexFindActive();
+    var viewerMode = !ta && !hexMode && viewerFindActive();
+    if (!ta && !viewerMode && !hexMode) { showToast(tr('当前视图不支持查找')); return; }
+    if (hexMode && replace) { showToast(tr('二进制视图不支持替换')); return; }
     if (viewerMode && replace) { showToast(tr('阅读视图不支持替换（按 F2 就地编辑或 F3 分屏）')); return; }
     findState.open = true;
     findState.replace = !!replace && !!ta;
@@ -1742,6 +2041,67 @@
     findCountEl.textContent = idx + '/' + count;
   }
 
+  // Search in the paged hex viewer: Rust scans the file's hex text and returns matches as
+  // [line, col, len]; F3 / Shift+F3 cycle through them and scroll the line into view.
+  var hexFindSeq = 0;
+  function hexFind(dir) {
+    var tab = activeTab();
+    var h = tab && tab.hex;
+    if (!h) return;
+    var q = findInput.value;
+    if (!q) {
+      findCountEl.textContent = '';
+      h.matches = null; h.matchMap = null; h.matchIdx = -1; h.findKey = '';
+      updateHexRowStates(tab);
+      return;
+    }
+    // A new query starts from the first match; F3/Enter on the same query keeps cycling.
+    var fkey = q + '\u0000' + (optMatchCase.checked ? '1' : '0') + (optWholeWord.checked ? '1' : '0');
+    if (h.findKey !== fkey) { h.findKey = fkey; h.matchIdx = -1; }
+    var seq = ++hexFindSeq;
+    request('findHex', {
+      path: tab.path, query: q,
+      matchCase: optMatchCase.checked, wholeWord: optWholeWord.checked
+    }, function (res) {
+      if (seq !== hexFindSeq || tab.id !== state.activeId) return;
+      if (res.type !== 'hexMatches') {
+        if (res.type === 'hexError') showToast(res.error || tr('未找到'), 'err');
+        return;
+      }
+      h.matches = res.matches || [];
+      h.matchMap = Object.create(null);
+      for (var i = 0; i < h.matches.length; i++) {
+        var ln = h.matches[i][0];
+        h.matchMap[ln] = (h.matchMap[ln] || 0) + 1;
+      }
+      if (!h.matches.length) {
+        h.matchIdx = -1;
+        findCountEl.textContent = tr('未找到');
+        updateHexRowStates(tab);
+        return;
+      }
+      var cur = h.matchIdx;
+      var curM = cur >= 0 && h.matches[cur] ? h.matches[cur] : null;
+      var idx = -1;
+      if (dir >= 0) {
+        for (var a = 0; a < h.matches.length; a++) {
+          var m = h.matches[a];
+          if (!curM || m[0] > curM[0] || (m[0] === curM[0] && m[1] > curM[1])) { idx = a; break; }
+        }
+        if (idx < 0) idx = 0;
+      } else {
+        for (var b = h.matches.length - 1; b >= 0; b--) {
+          var m2 = h.matches[b];
+          if (!curM || m2[0] < curM[0] || (m2[0] === curM[0] && m2[1] < curM[1])) { idx = b; break; }
+        }
+        if (idx < 0) idx = h.matches.length - 1;
+      }
+      h.matchIdx = idx;
+      findCountEl.textContent = (idx + 1) + '/' + h.matches.length;
+      hexScrollToLine(tab, h.matches[idx][0], true);
+    });
+  }
+
   function closeFindBar(silent) {
     findState.open = false;
     findBarEl.classList.add('hidden');
@@ -1749,6 +2109,7 @@
     if (!silent) {
       var ta = getFindTextarea();
       if (ta) ta.focus();
+      else if (hexFindActive()) hexScroll.focus();
     }
   }
 
@@ -1785,7 +2146,7 @@
 
   function findNext(dir) {
     var ta = getFindTextarea();
-    if (!ta) { if (viewerFindActive()) viewerFind(dir); return; }
+    if (!ta) { if (viewerFindActive()) viewerFind(dir); else if (hexFindActive()) hexFind(dir); return; }
     if (!findInput.value) { findCountEl.textContent = ''; return; }
     var matches = collectMatches(ta);
     if (matches.error) { findCountEl.textContent = matches.error; showToast(matches.error, 'err'); return; }
@@ -1882,6 +2243,18 @@
     gotoInput.focus();
   }
   function gotoLine() {
+    var gtab = activeTab();
+    if (gtab && gtab.big && gtab.hex) {
+      var graw = gotoInput.value.trim();
+      if (!/^\d+$/.test(graw)) { showToast(tr('只能输入数字！'), 'err'); return; }
+      var gno = parseInt(graw, 10);
+      if (gno < 1) { showToast(tr('只能输入数字！'), 'err'); return; }
+      if (gno > gtab.hex.lines) { showToast(tr('行号超出了总行数！'), 'err'); return; }
+      hexScrollToLine(gtab, gno - 1, true);
+      gotoBarEl.classList.add('hidden');
+      try { hexScroll.focus(); } catch (e) {}
+      return;
+    }
     var ta = getFindTextarea();
     if (!ta) return;
     var raw = gotoInput.value.trim();
@@ -2131,6 +2504,45 @@
     showMenu(ctxMenuEl, items, x, y);
   }
 
+  function showHexContextMenu(x, y) {
+    var tab = activeTab();
+    var sel = '';
+    try { sel = String(window.getSelection() || ''); } catch (e) {}
+    var items = [
+      { icon: ICON('copy'), label: tr('复制'), kbd: 'Ctrl+C', disabled: !sel && !(tab && tab.hex), action: function () { copyHexSelectionOrLine(); } },
+      { icon: ICON('copy'), label: tr('复制当前行'), action: function () { if (tab && tab.hex) copyHexLine(tab, tab.hex.selLine || 0); } },
+      { sep: true },
+      { icon: ICON('arrow-right-to-line'), label: tr('转到行…'), kbd: 'Ctrl+G', action: function () { openGotoBar(); } },
+      { sep: true },
+      { icon: ICON('globe'), label: tr('在 Web 中搜索'), disabled: !sel.trim(), action: function () { searchInWeb(sel.trim()); } }
+    ];
+    showMenu(ctxMenuEl, items, x, y);
+  }
+
+  function copyHexSelectionOrLine() {
+    var sel = '';
+    try { sel = String(window.getSelection() || ''); } catch (e) {}
+    if (sel) { host({ cmd: 'clipboardSet', text: sel }); showToast(tr('已复制')); return; }
+    var tab = activeTab();
+    if (tab && tab.hex) copyHexLine(tab, tab.hex.selLine || 0);
+  }
+
+  function copyHexLine(tab, ln) {
+    var h = tab && tab.hex;
+    if (!h) return;
+    if (hexBufferCovers(h, ln, ln)) {
+      host({ cmd: 'clipboardSet', text: h.bufLines[ln - h.bufStart] });
+      showToast(tr('已复制'));
+      return;
+    }
+    request('readHex', { path: tab.path, startLine: ln, count: 1 }, function (res) {
+      if (res.type === 'hexData' && res.lines && res.lines.length) {
+        host({ cmd: 'clipboardSet', text: res.lines[0] });
+        showToast(tr('已复制'));
+      }
+    });
+  }
+
   function doCopy(ta) {
     var sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
     if (!sel) return;
@@ -2168,6 +2580,7 @@
     if (t.closest('.tab')) return;
     if (t.closest('#findBar') || t.closest('#gotoBar') || t.closest('.modal')) return;
     if (t.closest('#textEditor')) { ev.preventDefault(); showEditorContextMenu(ev.clientX, ev.clientY, textEditor); return; }
+    if (t.closest('#hexScroll')) { ev.preventDefault(); showHexContextMenu(ev.clientX, ev.clientY); return; }
     if (t.closest('#sourceEditor')) { ev.preventDefault(); showEditorContextMenu(ev.clientX, ev.clientY, sourceEditorEl); return; }
     if (t.closest('#viewer')) { ev.preventDefault(); showMdContextMenu(ev.clientX, ev.clientY); return; }
     if (t.closest('#topbar')) { ev.preventDefault(); showMainMenu(ev.clientX, ev.clientY); return; }
@@ -2972,7 +3385,11 @@
 
   window.addEventListener('resize', debounce(function () {
     var tab = activeTab();
-    if (tab && isTextLike(tab.kind)) scheduleGutterUpdate();
+    if (tab && isTextLike(tab.kind)) {
+      if (tab.big) applyHexStyle(tab);
+      scheduleGutterUpdate();
+      updateCurrentLine();
+    }
     updateTabOverflow();
   }, 150));
 

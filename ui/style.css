@@ -439,6 +439,17 @@ body.maximized #app { border: none; }
 /* IME composition needs visible text: hide the layer and show the raw textarea text */
 #textEditor.composing { color: var(--fg); }
 
+/* ---------- paged hex viewer (big binaries) ---------- */
+#hexWrap { flex: 1; position: relative; min-width: 0; overflow: hidden; }
+#hexScroll { position: absolute; inset: 0; overflow: auto; outline: none; color: var(--fg); }
+#hexSizer { width: 1px; pointer-events: none; }
+#hexRows { position: absolute; left: 0; top: 0; white-space: pre; }
+.hex-row { white-space: pre; padding: 0 18px 0 10px; }
+.hex-row.current { background: var(--line-hl); }
+.hex-row.hit { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.hex-row.hit-cur { background: color-mix(in srgb, var(--accent) 38%, transparent); }
+.hex-row::selection { background: var(--sel); }
+
 /* ---------- syntax highlighting overlay ---------- */
 .hl-layer {
   position: absolute;
