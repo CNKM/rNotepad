@@ -6,15 +6,15 @@ Rust + WebView2 で作られた軽量な Windows デスクトップ用テキス�
 
 ## スクリーンショット
 
-![rNotepad メイン画面：Markdown 閲覧ビューとアウトライン](docs/screenshots/main.png)
+![rNotepad メイン画面：Markdown 閲覧ビューとアウトライン](docs/screenshots/ja/main.png)
 
 | 分割編集（ソース + ライブプレビュー） | HTML プレビュー |
 | --- | --- |
-| ![分割編集](docs/screenshots/split.png) | ![HTML プレビュー](docs/screenshots/html.png) |
+| ![分割編集](docs/screenshots/ja/split.png) | ![HTML プレビュー](docs/screenshots/ja/html.png) |
 
 | 設定 | すりガラス風の半透明（ライトテーマ） |
 | --- | --- |
-| ![設定](docs/screenshots/settings.png) | ![半透明](docs/screenshots/acrylic.png) |
+| ![設定](docs/screenshots/ja/settings.png) | ![半透明](docs/screenshots/ja/acrylic.png) |
 
 ## 機能
 

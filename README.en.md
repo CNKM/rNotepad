@@ -6,15 +6,15 @@ A lightweight Windows desktop text / Markdown / HTML editor built with Rust + We
 
 ## Screenshots
 
-![rNotepad main window: Markdown reading view with outline](docs/screenshots/main.png)
+![rNotepad main window: Markdown reading view with outline](docs/screenshots/en/main.png)
 
 | Split edit (source + live preview) | HTML preview |
 | --- | --- |
-| ![Split edit](docs/screenshots/split.png) | ![HTML preview](docs/screenshots/html.png) |
+| ![Split edit](docs/screenshots/en/split.png) | ![HTML preview](docs/screenshots/en/html.png) |
 
 | Settings | Acrylic transparency (light theme) |
 | --- | --- |
-| ![Settings](docs/screenshots/settings.png) | ![Acrylic transparency](docs/screenshots/acrylic.png) |
+| ![Settings](docs/screenshots/en/settings.png) | ![Acrylic transparency](docs/screenshots/en/acrylic.png) |
 
 ## Features
 
