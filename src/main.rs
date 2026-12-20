@@ -691,6 +691,47 @@ fn decode_bytes(bytes: &[u8], requested: &str) -> (String, String, String) {
     (normalized, enc_label, eol.to_string())
 }
 
+/// Bytes inspected for NUL when deciding whether a file is binary (git's heuristic).
+const BINARY_SNIFF_BYTES: usize = 8192;
+/// How many bytes of a binary file are rendered in the read-only hex view.
+const BINARY_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// True when the file should be shown as a binary (hex) view instead of being decoded
+/// as text — a NUL byte inside the first 8 KiB, unless a text BOM says otherwise
+/// (UTF-16 text is full of NUL bytes). Same idea as Sublime Text's "Binary" mode.
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    let n = bytes.len().min(BINARY_SNIFF_BYTES);
+    bytes[..n].contains(&0)
+}
+
+/// Sublime-style hex dump: 16 bytes per line as 8 groups of 4 lowercase hex digits
+/// (`0001 0203 …`). Returns the text and how many bytes it covers.
+fn hex_dump(bytes: &[u8], limit: usize) -> (String, usize) {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let shown = bytes.len().min(limit);
+    let mut out = String::with_capacity(shown / 16 * 40 + 16);
+    for (li, line) in bytes[..shown].chunks(16).enumerate() {
+        if li > 0 {
+            out.push('\n');
+        }
+        for (gi, pair) in line.chunks(2).enumerate() {
+            if gi > 0 {
+                out.push(' ');
+            }
+            out.push(H[(pair[0] >> 4) as usize] as char);
+            out.push(H[(pair[0] & 15) as usize] as char);
+            if pair.len() == 2 {
+                out.push(H[(pair[1] >> 4) as usize] as char);
+                out.push(H[(pair[1] & 15) as usize] as char);
+            }
+        }
+    }
+    (out, shown)
+}
+
 fn encode_text(text: &str, encoding: &str, eol: &str) -> Vec<u8> {
     let lf = text.replace("\r\n", "\n").replace('\r', "\n");
     let with_eol: String = match eol {
@@ -1571,33 +1612,53 @@ mod assoc {
         }
     }
 
+    /// The two verb keys. `*` shows the entry for every file; `lnkfile` carries the same
+    /// key name so that it replaces the `*` verb on shortcuts (.lnk): Explorer hands `*`
+    /// verbs the shortcut's target, while a verb under the shortcut's own class receives
+    /// the .lnk file itself.
+    fn ctx_verb_keys() -> [String; 2] {
+        [
+            format!("{}*\\shell\\rNotepad", CLASSES),
+            format!("{}lnkfile\\shell\\rNotepad", CLASSES),
+        ]
+    }
+
+    /// Writes one verb key (MUIVerb / Icon / MultiSelectModel + command).
+    fn write_ctx_verb(key: &str, verb: &str, icon: &str, cmd: &str) -> bool {
+        unsafe {
+            let Some(h) = create_key_in(HKEY_CURRENT_USER, key) else { return false };
+            set_sz(h, Some("MUIVerb"), verb);
+            set_sz(h, Some("Icon"), icon);
+            set_sz(h, Some("MultiSelectModel"), "Document");
+            let _ = RegCloseKey(h);
+            let Some(hc) = create_key_in(HKEY_CURRENT_USER, &format!("{}\\command", key)) else { return false };
+            set_sz(hc, None, cmd);
+            let _ = RegCloseKey(hc);
+            true
+        }
+    }
+
     /// Adds (or removes) "Open with rNotepad" in the file right-click menu. Writes only
     /// under HKCU\Software\Classes, so no elevation is needed:
     /// - `*\shell\rNotepad` — the verb shown for every file (MUIVerb / Icon / command),
     ///   invoked once per selected file (MultiSelectModel = Document);
+    /// - `lnkfile\shell\rNotepad` — same verb for shortcuts, so a .lnk opens itself;
     /// - `Applications\rNotepad.exe\SupportedTypes` — lets rNotepad show up in the
     ///   "Open with" lists / "Choose another app" picker for the supported extensions.
     pub fn apply_context_menu(on: bool, lang: &str, exts: &[String]) -> bool {
         let exe = exe_path();
-        let shell = format!("{}*\\shell\\rNotepad", CLASSES);
+        let verb = ctx_verb_label(lang);
+        let icon = format!("\"{}\",0", exe);
+        let cmd = format!("\"{}\" \"%1\"", exe);
         let app = format!("{}Applications\\rNotepad.exe", CLASSES);
         let stypes = format!("{}\\SupportedTypes", app);
         let mut ok = true;
         unsafe {
             if on {
-                if let Some(h) = create_key_in(HKEY_CURRENT_USER, &shell) {
-                    set_sz(h, Some("MUIVerb"), ctx_verb_label(lang));
-                    set_sz(h, Some("Icon"), &format!("\"{}\",0", exe));
-                    set_sz(h, Some("MultiSelectModel"), "Document");
-                    let _ = RegCloseKey(h);
-                } else {
-                    ok = false;
-                }
-                if let Some(h) = create_key_in(HKEY_CURRENT_USER, &format!("{}\\command", shell)) {
-                    set_sz(h, None, &format!("\"{}\" \"%1\"", exe));
-                    let _ = RegCloseKey(h);
-                } else {
-                    ok = false;
+                for key in ctx_verb_keys() {
+                    if !write_ctx_verb(&key, verb, &icon, &cmd) {
+                        ok = false;
+                    }
                 }
                 if let Some(h) = create_key_in(HKEY_CURRENT_USER, &app) {
                     set_sz(h, Some("FriendlyAppName"), "rNotepad");
@@ -1618,14 +1679,56 @@ mod assoc {
                     ok = false;
                 }
             } else {
-                let w = wide(&shell);
-                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+                for key in ctx_verb_keys() {
+                    let w = wide(&key);
+                    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+                }
                 let w2 = wide(&stypes);
                 let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w2.as_ptr()));
             }
             let _ = SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         }
         ok
+    }
+
+    /// Upgrades an existing `*` verb (written by builds that only knew `*\shell`) by
+    /// copying it onto the `lnkfile` verb. Returns true when the registry was changed.
+    pub fn sync_lnk_verb() -> bool {
+        unsafe {
+            let keys = ctx_verb_keys();
+            let Some(h) = open_key_in(HKEY_CURRENT_USER, &format!("{}\\command", keys[0]), false) else { return false };
+            let cmd = get_sz(h, None).unwrap_or_default();
+            let _ = RegCloseKey(h);
+            if cmd.is_empty() {
+                return false;
+            }
+            let Some(hs) = open_key_in(HKEY_CURRENT_USER, &keys[0], false) else { return false };
+            let verb = get_sz(hs, Some("MUIVerb")).unwrap_or_default();
+            let icon = get_sz(hs, Some("Icon")).unwrap_or_default();
+            let _ = RegCloseKey(hs);
+            if verb.is_empty() {
+                return false;
+            }
+            let mut same = false;
+            if let Some(hl) = open_key_in(HKEY_CURRENT_USER, &keys[1], false) {
+                let lv = get_sz(hl, Some("MUIVerb")).unwrap_or_default();
+                let li = get_sz(hl, Some("Icon")).unwrap_or_default();
+                let _ = RegCloseKey(hl);
+                if lv == verb && li == icon {
+                    if let Some(hc) = open_key_in(HKEY_CURRENT_USER, &format!("{}\\command", keys[1]), false) {
+                        let lc = get_sz(hc, None).unwrap_or_default();
+                        let _ = RegCloseKey(hc);
+                        same = lc == cmd;
+                    }
+                }
+            }
+            if same {
+                return false;
+            }
+            let ok = write_ctx_verb(&keys[1], &verb, &icon, &cmd);
+            let _ = SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+            ok
+        }
     }
 
     /// Re-launch this exe elevated (`runas`) to write the HKLM associations.
@@ -1684,6 +1787,11 @@ fn assoc_ctx_apply(on: bool, lang: &str, exts: &[String]) -> bool {
     assoc::apply_context_menu(on, lang, exts)
 }
 
+#[cfg(windows)]
+fn assoc_sync_lnk_verb() -> bool {
+    assoc::sync_lnk_verb()
+}
+
 #[cfg(not(windows))]
 fn assoc_ctx_enabled() -> bool {
     false
@@ -1691,6 +1799,11 @@ fn assoc_ctx_enabled() -> bool {
 
 #[cfg(not(windows))]
 fn assoc_ctx_apply(_on: bool, _lang: &str, _exts: &[String]) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn assoc_sync_lnk_verb() -> bool {
     false
 }
 
@@ -1901,6 +2014,8 @@ fn main() -> wry::Result<()> {
         return Ok(());
     }
     assoc_ensure_icons();
+    // Bring the lnkfile verb in line with the `*` verb (shortcut fix for older installs).
+    assoc_sync_lnk_verb();
 
     let event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
     if !force_new_window && !single_instance::start_server(event_loop.create_proxy()) {
@@ -2048,22 +2163,43 @@ fn main() -> wry::Result<()> {
                 "readFile" => {
                     let path_str = payload.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let enc = payload.get("encoding").and_then(|x| x.as_str()).unwrap_or("auto").to_string();
+                    // An explicit encoding pick ("reopen with encoding") always decodes as text.
+                    let sniff = payload.get("binaryCheck").and_then(|x| x.as_bool()).unwrap_or(true);
                     let path = PathBuf::from(&path_str);
                     match fs::read(&path) {
                         Ok(bytes) => {
-                            let (content, encoding, line_ending) = decode_bytes(&bytes, &enc);
-                            send_to_js(
-                                &ipc_slot,
-                                &json!({
-                                    "type": "fileData",
-                                    "reqId": req_id,
-                                    "path": path_str,
-                                    "content": content,
-                                    "encoding": encoding,
-                                    "lineEnding": line_ending,
-                                    "mtime": mtime_ms(&path).unwrap_or(0)
-                                }),
-                            );
+                            if sniff && is_binary_bytes(&bytes) {
+                                let (hex, shown) = hex_dump(&bytes, BINARY_PREVIEW_BYTES);
+                                send_to_js(
+                                    &ipc_slot,
+                                    &json!({
+                                        "type": "fileData",
+                                        "reqId": req_id,
+                                        "path": path_str,
+                                        "content": hex,
+                                        "encoding": "binary",
+                                        "lineEnding": "lf",
+                                        "mtime": mtime_ms(&path).unwrap_or(0),
+                                        "binary": true,
+                                        "size": bytes.len(),
+                                        "shown": shown
+                                    }),
+                                );
+                            } else {
+                                let (content, encoding, line_ending) = decode_bytes(&bytes, &enc);
+                                send_to_js(
+                                    &ipc_slot,
+                                    &json!({
+                                        "type": "fileData",
+                                        "reqId": req_id,
+                                        "path": path_str,
+                                        "content": content,
+                                        "encoding": encoding,
+                                        "lineEnding": line_ending,
+                                        "mtime": mtime_ms(&path).unwrap_or(0)
+                                    }),
+                                );
+                            }
                         }
                         Err(e) => send_to_js(
                             &ipc_slot,
@@ -2513,6 +2649,25 @@ mod tests {
         assert_eq!(assoc::ctx_verb_label("ja"), "rNotepad で開く");
         // Unknown language falls back to Chinese.
         assert_eq!(assoc::ctx_verb_label("fr"), "用 rNotepad 打开");
+    }
+
+    #[test]
+    fn binary_detection_and_hex_dump_follow_sublime_style() {
+        assert!(super::is_binary_bytes(&[0x4d, 0x5a, 0x00, 0x01]));
+        assert!(!super::is_binary_bytes(b"plain text\n"));
+        assert!(!super::is_binary_bytes(&[0xFF, 0xFE, b'a', 0x00]));
+        assert!(!super::is_binary_bytes(&[]));
+        let bytes: Vec<u8> = (0u8..=0x24).collect();
+        let (hex, shown) = super::hex_dump(&bytes, 64 * 1024);
+        assert_eq!(shown, bytes.len());
+        let lines: Vec<&str> = hex.split('\n').collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "0001 0203 0405 0607 0809 0a0b 0c0d 0e0f");
+        assert_eq!(lines[1], "1011 1213 1415 1617 1819 1a1b 1c1d 1e1f");
+        assert_eq!(lines[2], "2021 2223 24");
+        let (small, shown2) = super::hex_dump(&bytes, 8);
+        assert_eq!(shown2, 8);
+        assert_eq!(small, "0001 0203 0405 0607");
     }
 
     #[test]

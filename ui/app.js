@@ -8,6 +8,8 @@
   function isMdPath(p) { return /\.(md|markdown|mdown|mkd|mdwn)$/i.test(p || ''); }
   function isHtmlPath(p) { return /\.(html?|xhtml)$/i.test(p || ''); }
   function isRichKind(k) { return k === 'md' || k === 'html'; }
+  // Kinds edited/displayed in the plain textarea (binary = read-only hex view).
+  function isTextLike(k) { return k === 'text' || k === 'binary'; }
   function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
   function debounce(fn, ms) { var t; return function () { var args = arguments, self = this; clearTimeout(t); t = setTimeout(function () { fn.apply(self, args); }, ms); }; }
   function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
@@ -99,6 +101,11 @@
     return String(id || '').toUpperCase();
   }
   function eolLabel(id) { return id === 'crlf' ? 'CRLF' : (id === 'cr' ? 'CR' : 'LF'); }
+  function fmtBytes(n) {
+    if (n >= 1048576) return (Math.round(n / 1048576 * 100) / 100) + ' MB';
+    if (n >= 1024) return Math.round(n / 1024) + ' KB';
+    return n + ' B';
+  }
 
   var state = {
     settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)),
@@ -333,7 +340,7 @@
   function storeActiveUiState() {
     var tab = activeTab();
     if (!tab) return;
-    if (tab.kind === 'text') {
+    if (isTextLike(tab.kind)) {
       tab.caret = textEditor.selectionStart;
       tab.scrollTop = textEditor.scrollTop;
     } else {
@@ -387,7 +394,10 @@
   function readFileForTab(tab, encOverride) {
     tab.loading = true;
     var enc = encOverride || state.settings.decoding || 'auto';
-    request('readFile', { path: tab.path, encoding: enc }, function (res) {
+    // Reopening with an explicit encoding forces a text decode (escape hatch for binaries);
+    // "auto" keeps the binary check, so it brings a binary tab back to the hex view.
+    var explicitEnc = !!(encOverride && encOverride !== 'auto');
+    request('readFile', { path: tab.path, encoding: enc, binaryCheck: !explicitEnc }, function (res) {
       tab.loading = false;
       if (res.type === 'fileData') {
         tab.text = res.content;
@@ -395,8 +405,18 @@
         tab.encoding = res.encoding; tab.savedEncoding = res.encoding;
         tab.lineEnding = res.lineEnding; tab.savedLineEnding = res.lineEnding;
         tab.mtime = res.mtime; tab.dirty = false; tab.external = null; tab.loaded = true;
-        if (isMdPath(tab.path)) tab.kind = 'md';
+        if (res.binary) {
+          tab.kind = 'binary';
+          tab.mode = 'viewer';
+          tab.binarySize = res.size || 0;
+          tab.binaryShown = res.shown || 0;
+          if (tab.binarySize > tab.binaryShown) {
+            tab.text += '\n' + trf('… 仅显示前 {0}，文件共 {1}', fmtBytes(tab.binaryShown), fmtBytes(tab.binarySize));
+            tab.savedText = tab.text;
+          }
+        } else if (isMdPath(tab.path)) tab.kind = 'md';
         else if (isHtmlPath(tab.path)) tab.kind = 'html';
+        else tab.kind = 'text';
         if (tab.id === state.activeId) applyTabToUi(); else renderTabs();
         scheduleSessionSave();
       } else if (res.type === 'fileError') {
@@ -418,6 +438,7 @@
   function saveTab(tab, opts) {
     opts = opts || {};
     if (!tab) return;
+    if (tab.kind === 'binary') { showToast(tr('二进制文件仅供查看，无法保存'), 'err'); return; }
     if (tab._saving) return;
     tab._saving = true;
     var content = tab.text;
@@ -582,15 +603,20 @@
       stExternal.classList.add('hidden');
       stPath.textContent = '';
       stEncoding.textContent = '';
+      stEncoding.title = '';
       stEol.textContent = '';
+      stEol.classList.remove('hidden');
       stZoom.textContent = '';
       return;
     }
+    var isBin = tab.kind === 'binary';
     stPath.textContent = tab.path || tr('未保存');
-    stEncoding.textContent = encLabel(tab.encoding);
-    stEol.textContent = eolLabel(tab.lineEnding);
+    stEncoding.textContent = isBin ? tr('二进制') : encLabel(tab.encoding);
+    stEncoding.title = isBin ? tr('二进制文件，只读') : '';
+    stEol.textContent = isBin ? '' : eolLabel(tab.lineEnding);
+    stEol.classList.toggle('hidden', isBin);
     stZoom.textContent = Math.round(tab.zoom * 100) + '%';
-    if (tab.kind === 'text') {
+    if (isTextLike(tab.kind)) {
       var lc = lineColAt(tab.text, textEditor.selectionStart);
       var sel = textEditor.selectionEnd - textEditor.selectionStart;
       stLnCol.textContent = 'Ln ' + lc.line + ', Col ' + lc.col + (sel > 0 ? trf(' ({0} 已选)', sel) : '');
@@ -710,7 +736,8 @@
     textEditor.style.lineHeight = lh + 'px';
     textEditor.style.fontWeight = s.fontWeight;
     textEditor.style.fontStyle = s.fontStyle;
-    textEditor.classList.toggle('wrap', !!s.wordWrap);
+    textEditor.classList.toggle('wrap', !!s.wordWrap && tab.kind !== 'binary');
+    textEditor.readOnly = tab.kind === 'binary';
     textEditor.spellcheck = !!s.spellCheck;
     textEditor.setAttribute('dir', tab.rtl ? 'rtl' : 'ltr');
     lineGutter.style.display = s.lineNumbers ? '' : 'none';
@@ -772,7 +799,7 @@
 
   function updateGutter() {
     var tab = activeTab();
-    if (!tab || tab.kind !== 'text') return;
+    if (!tab || !isTextLike(tab.kind)) return;
     var s = state.settings;
     if (!s.lineNumbers) return;
     var text = tab.text;
@@ -794,7 +821,7 @@
     gutterVirtual = false;
     var lines = text.split('\n');
     var heights = null;
-    if (s.wordWrap && lines.length <= 3000) heights = measureWrappedLines(lines);
+    if (s.wordWrap && tab.kind !== 'binary' && lines.length <= 3000) heights = measureWrappedLines(lines);
     editorMetrics.heights = heights;
     if (heights) {
       var prefix = new Array(lines.length + 1);
@@ -816,7 +843,7 @@
   // Windowed gutter for large files: renders only the visible lines plus a small buffer.
   function renderGutterWindow() {
     var tab = activeTab();
-    if (!tab || tab.kind !== 'text') return;
+    if (!tab || !isTextLike(tab.kind)) return;
     var n = getLineStarts(tab.text).length;
     var lh = editorMetrics.lineHeight;
     var first = Math.max(0, Math.floor((textEditor.scrollTop - editorMetrics.padTop) / lh) - 4);
@@ -935,7 +962,7 @@
 
   function renderTextHl() {
     var tab = activeTab();
-    if (!tab || tab.kind !== 'text') return;
+    if (!tab || !isTextLike(tab.kind)) return;
     paintHl(textEditor, hlLayer, textHlLang(), {
       lh: editorMetrics.lineHeight, padTop: editorMetrics.padTop,
       heights: editorMetrics.heights, prefix: editorMetrics.prefix
@@ -1008,7 +1035,7 @@
 
   function updateCurrentLine() {
     var s = state.settings, tab = activeTab();
-    if (!tab || tab.kind !== 'text' || !s.lineHighlighter) {
+    if (!tab || !isTextLike(tab.kind) || !s.lineHighlighter) {
       currentLineEl.classList.add('hidden');
       var prevCur = lineGutterInner.querySelector('.ln.current');
       if (prevCur) prevCur.classList.remove('current');
@@ -1055,7 +1082,7 @@
 
   textEditor.addEventListener('scroll', function () {
     var tab = activeTab();
-    if (!tab || tab.kind !== 'text') return;
+    if (!tab || !isTextLike(tab.kind)) return;
     syncGutterScroll();
     if (hlLayer) syncHlScroll(textEditor, hlLayer);
     if (gutterVirtual) renderGutterWindow();
@@ -1065,6 +1092,7 @@
   });
 
   textEditor.addEventListener('keydown', function (ev) {
+    if (textEditor.readOnly) return;
     if (ev.key === 'Tab' && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
       ev.preventDefault();
       insertIntoTextarea(textEditor, tabInsertString());
@@ -1075,7 +1103,7 @@
     if (!state.settings.smartCopy) return;
     if (textEditor.selectionStart !== textEditor.selectionEnd) return;
     var tab = activeTab();
-    if (!tab || tab.kind !== 'text') return;
+    if (!tab || !isTextLike(tab.kind)) return;
     ev.preventDefault();
     var pos = textEditor.selectionStart, text = tab.text;
     var start = text.lastIndexOf('\n', pos - 1) + 1;
@@ -1089,7 +1117,7 @@
   document.addEventListener('selectionchange', function () {
     var tab = activeTab();
     if (!tab) return;
-    if (tab.kind === 'text' && document.activeElement === textEditor) {
+    if (isTextLike(tab.kind) && document.activeElement === textEditor) {
       updateCurrentLine();
       updateStatusBar();
     } else if (isRichKind(tab.kind) && tab.mode === 'split' && document.activeElement === sourceEditorEl) {
@@ -1631,7 +1659,7 @@
   function getFindTextarea() {
     var tab = activeTab();
     if (!tab) return null;
-    if (tab.kind === 'text') return textEditor;
+    if (isTextLike(tab.kind)) return textEditor;
     if (isRichKind(tab.kind) && tab.mode === 'split') return sourceEditorEl;
     return null;
   }
@@ -2086,12 +2114,12 @@
     var tab = activeTab();
     var sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
     var items = [
-      { icon: ICON('undo-2'), label: tr('撤销'), kbd: 'Ctrl+Z', action: function () { ta.focus(); document.execCommand('undo'); } },
-      { icon: ICON('redo-2'), label: tr('重做'), kbd: 'Ctrl+Y', action: function () { ta.focus(); document.execCommand('redo'); } },
+      { icon: ICON('undo-2'), label: tr('撤销'), kbd: 'Ctrl+Z', disabled: ta.readOnly, action: function () { ta.focus(); document.execCommand('undo'); } },
+      { icon: ICON('redo-2'), label: tr('重做'), kbd: 'Ctrl+Y', disabled: ta.readOnly, action: function () { ta.focus(); document.execCommand('redo'); } },
       { sep: true },
-      { icon: ICON('scissors'), label: tr('剪切'), kbd: 'Ctrl+X', action: function () { doCut(ta); } },
+      { icon: ICON('scissors'), label: tr('剪切'), kbd: 'Ctrl+X', disabled: ta.readOnly, action: function () { doCut(ta); } },
       { icon: ICON('copy'), label: tr('复制'), kbd: 'Ctrl+C', action: function () { doCopy(ta); } },
-      { icon: ICON('clipboard'), label: tr('粘贴'), kbd: 'Ctrl+V', action: function () { doPaste(ta); } },
+      { icon: ICON('clipboard'), label: tr('粘贴'), kbd: 'Ctrl+V', disabled: ta.readOnly, action: function () { doPaste(ta); } },
       { sep: true },
       { icon: ICON('box-select'), label: tr('全选'), kbd: 'Ctrl+A', action: function () { ta.focus(); ta.select(); } },
       { sep: true },
@@ -2151,10 +2179,12 @@
     if (!tab) return;
     var items = [{ head: tr('重新打开并解码为') }, { label: tr('自动猜测编码'), action: function () { reopenWithEncoding(tab, 'auto'); } }];
     ENCODINGS.forEach(function (e) { items.push({ label: e.label, action: function () { reopenWithEncoding(tab, e.id); } }); });
-    items.push({ sep: true }, { head: tr('以此编码保存') });
-    ENCODINGS.forEach(function (e) {
-      items.push({ label: e.label, action: function () { tab.encoding = e.id; recomputeDirty(tab); saveTab(tab); refreshActiveChrome(); } });
-    });
+    if (tab.kind !== 'binary') {
+      items.push({ sep: true }, { head: tr('以此编码保存') });
+      ENCODINGS.forEach(function (e) {
+        items.push({ label: e.label, action: function () { tab.encoding = e.id; recomputeDirty(tab); saveTab(tab); refreshActiveChrome(); } });
+      });
+    }
     showMenu(ctxMenuEl, items, x, y);
   }
   function reopenWithEncoding(tab, encId) {
@@ -2164,7 +2194,7 @@
   }
   function showEolMenu(x, y) {
     var tab = activeTab();
-    if (!tab) return;
+    if (!tab || tab.kind === 'binary') return;
     var opts = [['crlf', 'Windows (CRLF)'], ['cr', 'Macintosh (CR)'], ['lf', 'Unix (LF)']];
     showMenu(ctxMenuEl, opts.map(function (o) {
       return {
@@ -2186,7 +2216,7 @@
   function setZoom(tab, z) {
     tab.zoom = clamp(Math.round(z * 10) / 10, 0.5, 3);
     if (tab.id === state.activeId) {
-      if (tab.kind === 'text') { applyEditorStyle(tab); scheduleGutterUpdate(); updateCurrentLine(); }
+      if (isTextLike(tab.kind)) { applyEditorStyle(tab); scheduleGutterUpdate(); updateCurrentLine(); }
       else applyMdTabUi(tab);
     }
     updateStatusBar();
@@ -2462,7 +2492,7 @@
     applyOpacity(state.settings.opacity);
     var tab = activeTab();
     if (tab) {
-      if (tab.kind === 'text') {
+      if (isTextLike(tab.kind)) {
         applyEditorStyle(tab);
         updateGutter();
         updateCurrentLine();
@@ -2860,7 +2890,7 @@
     if (key === 'F3') {
       var tab9 = activeTab();
       if (tab9 && isRichKind(tab9.kind)) { ev.preventDefault(); setMdMode(tab9.mode === 'split' ? 'viewer' : 'split'); return; }
-      if (tab9 && tab9.kind === 'text') {
+      if (tab9 && isTextLike(tab9.kind)) {
         ev.preventDefault();
         if (findBarEl.classList.contains('hidden')) openFindBar(false);
         else findNext(ev.shiftKey ? -1 : 1);
@@ -2942,7 +2972,7 @@
 
   window.addEventListener('resize', debounce(function () {
     var tab = activeTab();
-    if (tab && tab.kind === 'text') scheduleGutterUpdate();
+    if (tab && isTextLike(tab.kind)) scheduleGutterUpdate();
     updateTabOverflow();
   }, 150));
 

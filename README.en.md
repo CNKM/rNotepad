@@ -22,6 +22,7 @@ A lightweight Windows desktop text / Markdown / HTML editor built with Rust + We
 - Encodings and line endings: UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE / GBK / GB18030 / Big5 / Shift JIS / EUC-KR / Windows-1252; CRLF / LF / CR; encoding auto-detection on open
 - Recent files, optional "Remember open files" session restore
 - Drop files onto the window to open; pass file paths on the command line
+- Binary files (`.exe` / `.dll` / `.png` / `.lnk` …): opened in a read-only hex view like Sublime Text (16 bytes per line in 2-byte groups, with line numbers; the status bar shows "Binary"; the first 64 KB are shown with the total size noted at the end); "Reopen and decode as" in the status-bar encoding menu forces a text view
 
 ![Split edit: source on the left + live preview on the right](docs/screenshots/en/split.png)
 
