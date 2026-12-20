@@ -4583,23 +4583,34 @@
     ctxWrap.appendChild(ctxCb); ctxWrap.appendChild(ctxTxt);
     body.appendChild(ctxWrap);
     var ctxHint = document.createElement('p');
-    ctxHint.className = 'assoc-note assoc-ctx-hint';
-    ctxHint.appendChild(document.createTextNode(tr('无需管理员权限，对任意文件生效。')));
+    ctxHint.className = 'assoc-note assoc-ctx-hint hidden';
     var ctxStatus = document.createElement('span'); ctxStatus.className = 'assoc-ctx-status';
     ctxHint.appendChild(ctxStatus);
     body.appendChild(ctxHint);
+    var ctxTimer = null;
+    function showCtxStatus(msg, clearMs) {
+      ctxStatus.textContent = msg || '';
+      ctxHint.classList.toggle('hidden', !msg);
+      if (ctxTimer) { clearTimeout(ctxTimer); ctxTimer = null; }
+      if (msg && clearMs) {
+        ctxTimer = setTimeout(function () {
+          ctxTimer = null;
+          ctxStatus.textContent = '';
+          ctxHint.classList.add('hidden');
+        }, clearMs);
+      }
+    }
     var sep = document.createElement('div'); sep.className = 'assoc-sep';
     body.appendChild(sep);
     ctxCb.addEventListener('change', function () {
       var want = ctxCb.checked;
-      ctxStatus.textContent = '';
+      showCtxStatus('');
       request('assocCtx', { on: want, lang: state.settings.lang, exts: ASSOC_EXTS }, function (res) {
         if (res && res.ok) {
-          ctxStatus.textContent = want ? tr('已添加右键菜单项') : tr('已移除右键菜单项');
-          setTimeout(function () { ctxStatus.textContent = ''; }, 3200);
+          showCtxStatus(want ? tr('已添加右键菜单项') : tr('已移除右键菜单项'), 3200);
         } else {
           ctxCb.checked = !want;
-          ctxStatus.textContent = tr('右键菜单设置失败');
+          showCtxStatus(tr('右键菜单设置失败'));
         }
       });
     });
