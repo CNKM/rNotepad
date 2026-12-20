@@ -2550,6 +2550,36 @@
   var ASSOC_EXTS = ['.txt', '.md', '.markdown', '.log', '.ini', '.cfg', '.conf', '.json', '.xml', '.yaml', '.yml', '.toml', '.csv', '.html', '.htm', '.css', '.js', '.ts', '.py', '.rs', '.c', '.h', '.cpp', '.java', '.sql', '.bat', '.cmd', '.ps1'];
 
   function renderAssocBody(body) {
+    // Right-click menu entry: per-user registry verb, applied as soon as it is toggled.
+    var ctxWrap = document.createElement('label');
+    ctxWrap.className = 'assoc-ctx';
+    var ctxCb = document.createElement('input'); ctxCb.type = 'checkbox'; ctxCb.id = 'assocCtxToggle';
+    var ctxTxt = document.createElement('span');
+    ctxTxt.textContent = tr('在文件右键菜单中显示「用 rNotepad 打开」');
+    ctxWrap.appendChild(ctxCb); ctxWrap.appendChild(ctxTxt);
+    body.appendChild(ctxWrap);
+    var ctxHint = document.createElement('p');
+    ctxHint.className = 'assoc-note assoc-ctx-hint';
+    ctxHint.appendChild(document.createTextNode(tr('勾选后立即生效，无需管理员权限：右键任意文件即可选择 rNotepad 打开，rNotepad 也会出现在「打开方式」列表中。')));
+    var ctxStatus = document.createElement('span'); ctxStatus.className = 'assoc-ctx-status';
+    ctxHint.appendChild(ctxStatus);
+    body.appendChild(ctxHint);
+    var sep = document.createElement('div'); sep.className = 'assoc-sep';
+    body.appendChild(sep);
+    ctxCb.addEventListener('change', function () {
+      var want = ctxCb.checked;
+      ctxStatus.textContent = '';
+      request('assocCtx', { on: want, lang: state.settings.lang, exts: ASSOC_EXTS }, function (res) {
+        if (res && res.ok) {
+          ctxStatus.textContent = want ? tr('已添加右键菜单项') : tr('已移除右键菜单项');
+          setTimeout(function () { ctxStatus.textContent = ''; }, 3200);
+        } else {
+          ctxCb.checked = !want;
+          ctxStatus.textContent = tr('右键菜单设置失败');
+        }
+      });
+    });
+
     var note = document.createElement('p');
     note.className = 'assoc-note';
     note.textContent = tr('勾选扩展名后点击「应用关联」，所选类型将直接用 rNotepad 打开。');
@@ -2576,6 +2606,7 @@
       request('assocList', { exts: ASSOC_EXTS }, function (res) {
         var list = (res && res.list) || {};
         ASSOC_EXTS.forEach(function (ext) { if (boxes[ext]) boxes[ext].checked = !!list[ext]; });
+        ctxCb.checked = !!(res && res.ctx);
       });
     }
     btnAll.addEventListener('click', function () { ASSOC_EXTS.forEach(function (e) { boxes[e].checked = true; }); });

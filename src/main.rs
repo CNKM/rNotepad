@@ -1551,6 +1551,83 @@ mod assoc {
         ok
     }
 
+    /// Label of the Explorer context-menu verb, in the app's UI language.
+    pub fn ctx_verb_label(lang: &str) -> &'static str {
+        match lang {
+            "en" => "Open with rNotepad",
+            "ja" => "rNotepad で開く",
+            _ => "用 rNotepad 打开",
+        }
+    }
+
+    /// True when the per-user "Open with rNotepad" context-menu verb is registered.
+    pub fn context_menu_enabled() -> bool {
+        unsafe {
+            let sub = format!("{}*\\shell\\rNotepad\\command", CLASSES);
+            let Some(h) = open_key_in(HKEY_CURRENT_USER, &sub, false) else { return false };
+            let v = get_sz(h, None);
+            let _ = RegCloseKey(h);
+            v.map(|s| !s.is_empty()).unwrap_or(false)
+        }
+    }
+
+    /// Adds (or removes) "Open with rNotepad" in the file right-click menu. Writes only
+    /// under HKCU\Software\Classes, so no elevation is needed:
+    /// - `*\shell\rNotepad` — the verb shown for every file (MUIVerb / Icon / command),
+    ///   invoked once per selected file (MultiSelectModel = Document);
+    /// - `Applications\rNotepad.exe\SupportedTypes` — lets rNotepad show up in the
+    ///   "Open with" lists / "Choose another app" picker for the supported extensions.
+    pub fn apply_context_menu(on: bool, lang: &str, exts: &[String]) -> bool {
+        let exe = exe_path();
+        let shell = format!("{}*\\shell\\rNotepad", CLASSES);
+        let app = format!("{}Applications\\rNotepad.exe", CLASSES);
+        let stypes = format!("{}\\SupportedTypes", app);
+        let mut ok = true;
+        unsafe {
+            if on {
+                if let Some(h) = create_key_in(HKEY_CURRENT_USER, &shell) {
+                    set_sz(h, Some("MUIVerb"), ctx_verb_label(lang));
+                    set_sz(h, Some("Icon"), &format!("\"{}\",0", exe));
+                    set_sz(h, Some("MultiSelectModel"), "Document");
+                    let _ = RegCloseKey(h);
+                } else {
+                    ok = false;
+                }
+                if let Some(h) = create_key_in(HKEY_CURRENT_USER, &format!("{}\\command", shell)) {
+                    set_sz(h, None, &format!("\"{}\" \"%1\"", exe));
+                    let _ = RegCloseKey(h);
+                } else {
+                    ok = false;
+                }
+                if let Some(h) = create_key_in(HKEY_CURRENT_USER, &app) {
+                    set_sz(h, Some("FriendlyAppName"), "rNotepad");
+                    let _ = RegCloseKey(h);
+                }
+                if let Some(h) = create_key_in(HKEY_CURRENT_USER, &format!("{}\\DefaultIcon", app)) {
+                    set_sz(h, None, &format!("\"{}\",0", exe));
+                    let _ = RegCloseKey(h);
+                }
+                if let Some(h) = create_key_in(HKEY_CURRENT_USER, &stypes) {
+                    for ext in exts {
+                        if let Some(e) = normalize_ext(ext) {
+                            set_sz(h, Some(&e), "");
+                        }
+                    }
+                    let _ = RegCloseKey(h);
+                } else {
+                    ok = false;
+                }
+            } else {
+                let w = wide(&shell);
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+                let w2 = wide(&stypes);
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w2.as_ptr()));
+            }
+            let _ = SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+        ok
+    }
+
     /// Re-launch this exe elevated (`runas`) to write the HKLM associations.
     pub fn launch_elevated(all: &[String], on: &[String], lang: &str) -> bool {
         let exe = exe_path();
@@ -1595,6 +1672,26 @@ fn assoc_launch_elevated(all: &[String], on: &[String], lang: &str) -> bool {
 #[cfg(windows)]
 fn assoc_ensure_icons() {
     assoc::ensure_icons();
+}
+
+#[cfg(windows)]
+fn assoc_ctx_enabled() -> bool {
+    assoc::context_menu_enabled()
+}
+
+#[cfg(windows)]
+fn assoc_ctx_apply(on: bool, lang: &str, exts: &[String]) -> bool {
+    assoc::apply_context_menu(on, lang, exts)
+}
+
+#[cfg(not(windows))]
+fn assoc_ctx_enabled() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn assoc_ctx_apply(_on: bool, _lang: &str, _exts: &[String]) -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -2183,7 +2280,21 @@ fn main() -> wry::Result<()> {
                     }
                     send_to_js(
                         &ipc_slot,
-                        &json!({"type": "assocList", "reqId": req_id, "list": Value::Object(map)}),
+                        &json!({"type": "assocList", "reqId": req_id, "list": Value::Object(map), "ctx": assoc_ctx_enabled()}),
+                    );
+                }
+                "assocCtx" => {
+                    let on = payload.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let lang = lang_of(&payload);
+                    let exts: Vec<String> = payload
+                        .get("exts")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let ok = assoc_ctx_apply(on, lang, &exts);
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({"type": "assocCtx", "reqId": req_id, "ok": ok, "on": on}),
                     );
                 }
                 "assocApply" => {
@@ -2198,6 +2309,11 @@ fn main() -> wry::Result<()> {
                     let on = list("on");
                     let lang = lang_of(&payload);
                     let user_ok = assoc_apply_user(&all, &on, lang);
+                    // Keep the context-menu verb label / SupportedTypes in sync with the
+                    // current language and extension list.
+                    if assoc_ctx_enabled() {
+                        assoc_ctx_apply(true, lang, &all);
+                    }
                     let ok = assoc_launch_elevated(&all, &on, lang);
                     send_to_js(
                         &ipc_slot,
@@ -2388,6 +2504,15 @@ mod tests {
             seen.push(progid);
         }
         assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn context_menu_verb_labels_are_localized() {
+        assert_eq!(assoc::ctx_verb_label("zh"), "用 rNotepad 打开");
+        assert_eq!(assoc::ctx_verb_label("en"), "Open with rNotepad");
+        assert_eq!(assoc::ctx_verb_label("ja"), "rNotepad で開く");
+        // Unknown language falls back to Chinese.
+        assert_eq!(assoc::ctx_verb_label("fr"), "用 rNotepad 打开");
     }
 
     #[test]

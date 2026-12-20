@@ -868,6 +868,12 @@ body.maximized #app { border: none; }
 .about-list { margin: 0; padding-left: 18px; color: var(--fg); font-size: calc(14.5px * var(--ui-scale)); line-height: 1.95; }
 .about-list li::marker { color: var(--muted); }
 .assoc-note { font-size: calc(13.5px * var(--ui-scale)); color: var(--muted); line-height: 1.6; margin: 0 0 12px; }
+.assoc-ctx { display: flex; align-items: center; gap: 8px; font-size: calc(14.5px * var(--ui-scale)); cursor: pointer; padding: 4px 6px; border-radius: 5px; width: fit-content; }
+.assoc-ctx:hover { background: var(--hover); }
+.assoc-ctx input { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; flex: 0 0 auto; }
+.assoc-ctx-hint { margin: 4px 0 14px 6px; }
+.assoc-ctx-status { margin: 0 0 0 8px; color: var(--accent); }
+.assoc-sep { height: 1px; background: var(--border); margin: 0 0 14px; }
 .assoc-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
 .assoc-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 12px; }
 .assoc-item { display: flex; align-items: center; gap: 8px; font-size: calc(14.5px * var(--ui-scale)); cursor: pointer; padding: 4px 6px; border-radius: 5px; }
