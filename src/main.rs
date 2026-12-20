@@ -3206,13 +3206,14 @@ mod updater {
     use tao::event_loop::EventLoopProxy;
     use windows::Win32::Foundation::GetLastError;
 
-    const API_URL: &str = "https://api.github.com/repos/CNKM/rNotepad/releases/latest";
+    const RELEASE_LATEST_URL: &str = "https://github.com/CNKM/rNotepad/releases/latest";
+    const RELEASE_TAG_PREFIX: &str = "https://github.com/CNKM/rNotepad/releases/tag/";
     const DOWNLOAD_PREFIX: &str = "https://github.com/CNKM/rNotepad/releases/download/";
     const TEST_API_ENV: &str = "RNOTEPAD_UPDATE_API_URL";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // Bypass the system proxy: shared proxy exit IPs often hit GitHub's unauthenticated
-    // API rate limit (HTTP 403), while a direct connection uses this machine's own quota.
-    const INTERNET_OPEN_TYPE_DIRECT: u32 = 1;
+    // Use Windows' own network configuration (system proxy / PAC / direct), matching
+    // how the rest of the system accesses the network.
+    const INTERNET_OPEN_TYPE_PRECONFIG: u32 = 0;
 
     static CHECKING: AtomicBool = AtomicBool::new(false);
     static DOWNLOADING: AtomicBool = AtomicBool::new(false);
@@ -3264,6 +3265,7 @@ mod updater {
         fn InternetOpenW(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> HInternet;
         fn InternetOpenUrlW(h: HInternet, url: *const u16, headers: *const u16, headers_len: u32, flags: u32, ctx: usize) -> HInternet;
         fn InternetSetOptionW(h: HInternet, option: u32, buf: *const c_void, len: u32) -> i32;
+        fn InternetQueryOptionW(h: HInternet, option: u32, buf: *mut c_void, len: *mut u32) -> i32;
         fn InternetReadFile(h: HInternet, buf: *mut c_void, len: u32, read: *mut u32) -> i32;
         fn HttpQueryInfoW(h: HInternet, info: u32, buf: *mut c_void, len: *mut u32, index: *mut u32) -> i32;
         fn InternetCloseHandle(h: HInternet) -> i32;
@@ -3284,7 +3286,7 @@ mod updater {
 
     fn open_http(url: &str, headers: &str) -> Result<HttpStream, UpdateError> {
         let agent = wide(&format!("rNotepad/{}", env!("CARGO_PKG_VERSION")));
-        let h_session = unsafe { InternetOpenW(agent.as_ptr(), INTERNET_OPEN_TYPE_DIRECT, ptr::null(), ptr::null(), 0) };
+        let h_session = unsafe { InternetOpenW(agent.as_ptr(), INTERNET_OPEN_TYPE_PRECONFIG, ptr::null(), ptr::null(), 0) };
         if h_session.is_null() {
             return Err(UpdateError::new("network", format!("WinINet {}", last_err())));
         }
@@ -3401,13 +3403,97 @@ mod updater {
         base.join("rNotepad").join("update")
     }
 
+    fn tag_from_release_location(location: &str) -> Option<String> {
+        let loc = location.trim();
+        let loc = loc.split(['?', '#']).next().unwrap_or(loc).trim_end_matches('/');
+        let tag = loc.strip_prefix(RELEASE_TAG_PREFIX)?;
+        if tag.is_empty() || tag.contains('/') || parse_version(tag).is_none() {
+            return None;
+        }
+        Some(tag.to_string())
+    }
+
+    // GitHub's release page redirects /releases/latest to /releases/tag/vX.Y.Z.
+    // This avoids the unauthenticated API's 60/hour rate limit while still using the
+    // Windows system network configuration.
+    fn fetch_latest_tag() -> Result<String, UpdateError> {
+        let agent = wide(&format!("rNotepad/{}", env!("CARGO_PKG_VERSION")));
+        let h_session = unsafe { InternetOpenW(agent.as_ptr(), INTERNET_OPEN_TYPE_PRECONFIG, ptr::null(), ptr::null(), 0) };
+        if h_session.is_null() {
+            return Err(UpdateError::new("network", format!("WinINet {}", last_err())));
+        }
+        let session = Handle(h_session);
+        let timeout: u32 = 15000;
+        let recv_timeout: u32 = 30000;
+        unsafe {
+            InternetSetOptionW(session.0, 2, &timeout as *const u32 as *const c_void, 4);
+            InternetSetOptionW(session.0, 5, &timeout as *const u32 as *const c_void, 4);
+            InternetSetOptionW(session.0, 6, &recv_timeout as *const u32 as *const c_void, 4);
+            InternetSetOptionW(session.0, 7, &recv_timeout as *const u32 as *const c_void, 4);
+        }
+        let wurl = wide(RELEASE_LATEST_URL);
+        let whdr = wide("User-Agent: rNotepad\r\nAccept: text/html\r\n");
+        let flags = 0x8000_0000u32 | 0x0400_0000u32 | 0x0000_0200u32; // reload, no cache, no UI
+        let h_url = unsafe {
+            InternetOpenUrlW(session.0, wurl.as_ptr(), whdr.as_ptr(), (whdr.len() - 1) as u32, flags, 0)
+        };
+        if h_url.is_null() {
+            return Err(UpdateError::new("network", format!("WinINet {}", last_err())));
+        }
+        let handle = Handle(h_url);
+        let mut status: u32 = 0;
+        let mut slen: u32 = 4;
+        let ok = unsafe {
+            HttpQueryInfoW(handle.0, 19 | 0x2000_0000, &mut status as *mut u32 as *mut c_void, &mut slen, ptr::null_mut())
+        };
+        if ok == 0 {
+            return Err(UpdateError::new("network", format!("HTTP info {}", last_err())));
+        }
+        if status == 404 {
+            return Err(UpdateError::new("no_asset", "no release found"));
+        }
+        if !(200..400).contains(&status) {
+            return Err(UpdateError::new("http", format!("HTTP {}", status)));
+        }
+        let mut buf = vec![0u16; 2048];
+        let mut blen = (buf.len() * 2) as u32;
+        // WinINet follows the 302 automatically for GET; InternetQueryOption(URL) then
+        // gives the final /releases/tag/vX.Y.Z address. If redirects were not followed,
+        // read the Location header instead.
+        let ok = if status >= 300 {
+            unsafe { HttpQueryInfoW(handle.0, 33, buf.as_mut_ptr() as *mut c_void, &mut blen, ptr::null_mut()) }
+        } else {
+            unsafe { InternetQueryOptionW(handle.0, 34, buf.as_mut_ptr() as *mut c_void, &mut blen) }
+        };
+        if ok == 0 {
+            return Err(UpdateError::new("parse", format!("final URL {}", last_err())));
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let location = String::from_utf16_lossy(&buf[..n]);
+        tag_from_release_location(&location).ok_or_else(|| UpdateError::new("parse", "invalid release redirect"))
+    }
+
     fn check_latest() -> Result<Option<UpdateInfo>, UpdateError> {
-        let url = std::env::var(TEST_API_ENV)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| API_URL.to_string());
+        if let Ok(test_url) = std::env::var(TEST_API_ENV) {
+            if !test_url.trim().is_empty() {
+                return check_latest_json(&test_url);
+            }
+        }
+        let tag = fetch_latest_tag()?;
+        let latest = tag.trim_start_matches(['v', 'V']).to_string();
+        if !version_newer(&latest, env!("CARGO_PKG_VERSION")) {
+            return Ok(None);
+        }
+        let url = format!("{}{}/rNotepad-{}-win-x64.zip", DOWNLOAD_PREFIX, tag, tag);
+        if !valid_download_url(&url) {
+            return Err(UpdateError::new("no_asset", "unexpected release URL"));
+        }
+        Ok(Some(UpdateInfo { version: latest, tag, url, size: 0 }))
+    }
+
+    fn check_latest_json(url: &str) -> Result<Option<UpdateInfo>, UpdateError> {
         let mut resp = open_http(
-            &url,
+            url,
             "User-Agent: rNotepad\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
         )?;
         let mut body = Vec::new();
@@ -3699,6 +3785,19 @@ mod updater {
             assert!(!version_newer("0.2.25", "0.2.26"));
             assert!(parse_version("v1.2.3-beta").is_some());
             assert!(parse_version("abc").is_none());
+        }
+        #[test]
+        fn update_release_redirect_parses_tag() {
+            assert_eq!(
+                tag_from_release_location("https://github.com/CNKM/rNotepad/releases/tag/v0.2.30").as_deref(),
+                Some("v0.2.30")
+            );
+            assert_eq!(tag_from_release_location("https://example.com/CNKM/rNotepad/releases/tag/v0.2.30"), None);
+            assert_eq!(tag_from_release_location("https://github.com/CNKM/rNotepad/releases/tag/not-a-version"), None);
+            assert_eq!(
+                tag_from_release_location("https://github.com/CNKM/rNotepad/releases/tag/v0.2.30?foo=1").as_deref(),
+                Some("v0.2.30")
+            );
         }
         #[test]
         fn update_download_url_accepts_release_assets_only() {
