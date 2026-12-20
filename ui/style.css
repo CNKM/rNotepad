@@ -451,7 +451,7 @@ body.maximized #app { border: none; }
 .hex-row.hit-cur { background: color-mix(in srgb, var(--accent) 38%, transparent); }
 .hex-row::selection { background: var(--sel); }
 .hex-sel { background: color-mix(in srgb, var(--accent) 45%, transparent); }
-.hex-caret { background: var(--accent); color: var(--editor-bg); border-radius: 1px; }
+.hex-caret { background: var(--hex-caret-bg, var(--accent)); color: var(--hex-caret-ink, #ffffff); border-radius: 2px; }
 #bigTextWrap { flex: 1; position: relative; min-width: 0; overflow: hidden; }
 #bigTextScroll { position: absolute; inset: 0; overflow: auto; outline: none; color: var(--fg); }
 #bigTextSizer { width: 1px; pointer-events: none; }

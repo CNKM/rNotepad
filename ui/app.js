@@ -230,6 +230,20 @@
 
   // ================= theme =================
   var systemLightQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+  // Solid, high-contrast colours for the hex caret block. The editor background is
+  // translucent when window opacity is on, so using it as the caret text colour made
+  // the glyph melt into the accent block. Deepen the block slightly and pick white or
+  // near-black ink by relative luminance (equal contrast at L ≈ 0.19).
+  function accentCaretColors(accent) {
+    var m = /^#?([0-9a-f]{6})$/i.exec(String(accent || ''));
+    var n = m ? parseInt(m[1], 16) : 0x4da3ff;
+    var rgb = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    var bg = rgb.map(function (v) { return Math.round(v * 0.8); });
+    function lin(v) { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }
+    var lum = 0.2126 * lin(bg[0]) + 0.7152 * lin(bg[1]) + 0.0722 * lin(bg[2]);
+    var hex = '#' + bg.map(function (v) { return ('0' + v.toString(16)).slice(-2); }).join('');
+    return { bg: hex, ink: lum > 0.19 ? '#0f1216' : '#ffffff' };
+  }
   function applyTheme() {
     var t = state.settings.theme;
     var resolved = t === 'system' ? (systemLightQuery && systemLightQuery.matches ? 'light' : 'dark') : t;
@@ -238,6 +252,9 @@
     document.documentElement.style.setProperty('--accent', accent);
     document.documentElement.style.setProperty('--accent-soft', 'color-mix(in srgb, ' + accent + ' 18%, transparent)');
     document.documentElement.style.setProperty('--sel', 'color-mix(in srgb, ' + accent + ' 28%, transparent)');
+    var caret = accentCaretColors(accent);
+    document.documentElement.style.setProperty('--hex-caret-bg', caret.bg);
+    document.documentElement.style.setProperty('--hex-caret-ink', caret.ink);
     // Window frame + active tab marker follow the Windows accent colour (like Notepads).
     var winAccent = (typeof window.__sysAccent === 'string' && window.__sysAccent) ? window.__sysAccent : accent;
     document.documentElement.style.setProperty('--win-accent', winAccent);
