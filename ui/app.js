@@ -888,6 +888,7 @@
     renderTextHl();
     updateStatusBar();
     updateTitle();
+    if (tab.kind === 'binary' && !hexInlineHintShown) { hexInlineHintShown = true; showToast(tr('十六进制文本可直接编辑，Ctrl+S 校验并保存')); }
   }
 
   // ================= paged hex viewer (big binaries) =================
@@ -902,6 +903,7 @@
   var HEX_BUF_AFTER = 96;       // lines fetched below the visible window
   var HEX_CHUNK_MAX = 1024;     // must match HEX_CHUNK_MAX_LINES in Rust
   var HEX_ROW_PAD_L = 10;       // must match .hex-row padding-left in style.css
+  var hexBigHintShown = false, hexInlineHintShown = false;
 
   // Blink clamps element heights to 33,554,432 device pixels; keep the sizer safely
   // below that for the current devicePixelRatio so it is never silently truncated.
@@ -946,6 +948,8 @@
     updateCurrentLine();
     updateStatusBar();
     updateTitle();
+    try { hexScroll.focus({ preventScroll: true }); } catch (e) { try { hexScroll.focus(); } catch (e2) {} }
+    if (!hexBigHintShown) { hexBigHintShown = true; showToast(tr('点击字节后输入十六进制数字即可修改，Ctrl+S 保存')); }
   }
 
   function applyHexStyle(tab) {
@@ -1323,7 +1327,7 @@
     hexScroll.scrollTop += d / h.scale;
   }, { passive: false });
 
-  hexScroll.addEventListener('keydown', function (ev) {
+  function handleHexScrollKey(ev) {
     var tab = activeTab();
     if (!tab || !tab.big || !tab.hex) return;
     var h = tab.hex;
@@ -1393,7 +1397,8 @@
     else return;
     ev.preventDefault();
     hexScroll.scrollTop += d / (h.scale || 1);
-  });
+  }
+  hexScroll.addEventListener('keydown', handleHexScrollKey);
 
   // Clicking a row places the byte caret at the byte nearest the pointer.
   hexRows.addEventListener('mousedown', function (ev) {
@@ -1406,6 +1411,10 @@
     var ln = parseInt(row.getAttribute('data-line'), 10);
     if (isNaN(ln)) return;
     if (hexLineText(h, ln) == null) return;
+    // The rows are re-rendered below, which detaches the clicked node; without
+    // preventDefault the browser would then move focus to <body> and typed hex digits
+    // would never reach the viewer. Focus #hexScroll explicitly instead.
+    ev.preventDefault();
     var bytes = Math.max(1, hexLineBytes(h, ln));
     var rect = row.getBoundingClientRect();
     var col = Math.floor((ev.clientX - rect.left - HEX_ROW_PAD_L) / (h.charW || 8));
@@ -1419,7 +1428,7 @@
     renderHexWindow(tab, true);
     updateCurrentLine();
     updateStatusBar();
-    try { hexScroll.focus(); } catch (e) {}
+    try { hexScroll.focus({ preventScroll: true }); } catch (e) { try { hexScroll.focus(); } catch (e2) {} }
   });
 
   function scheduleGutterUpdate() {
@@ -1801,8 +1810,10 @@
     if (fixed) {
       textEditor.value = fixed.text;
       try { textEditor.setSelectionRange(fixed.start, fixed.end); } catch (e) {}
+      showToast(tr('仅可输入十六进制数字（0-9、a-f）和空格'), 'err');
     }
     tab.text = textEditor.value;
+    tab.caret = textEditor.selectionStart; // restored after the save-time re-read reflows the dump
     recomputeDirty(tab);
     updateActiveTabDirty();
     updateStatusBar();
@@ -3198,7 +3209,9 @@
 
   // ================= modals & dialogs =================
   var modalDismissible = false;
+  var modalPrevFocus = null;
   function openModal(el, dismissible) {
+    if (modalLayer.classList.contains('hidden')) modalPrevFocus = document.activeElement;
     modalLayer.innerHTML = '';
     modalLayer.appendChild(el);
     modalLayer.classList.remove('hidden');
@@ -3208,6 +3221,19 @@
     modalLayer.classList.add('hidden');
     modalLayer.innerHTML = '';
     modalDismissible = false;
+    var prev = modalPrevFocus;
+    modalPrevFocus = null;
+    if (prev && prev !== document.body && prev !== document.documentElement && document.contains(prev) && prev.focus) {
+      try { prev.focus({ preventScroll: true }); } catch (e) { try { prev.focus(); } catch (e2) {} }
+    }
+    // If focus could not be restored (the opener is gone or hidden), return it to the
+    // editor of the active tab so typing continues to work after the dialog closes.
+    if (!document.activeElement || document.activeElement === document.body) {
+      var ft = activeTab();
+      if (ft && isTextLike(ft.kind)) {
+        try { if (ft.big) hexScroll.focus({ preventScroll: true }); else textEditor.focus({ preventScroll: true }); } catch (e3) {}
+      }
+    }
   }
   modalLayer.addEventListener('mousedown', function (ev) {
     if (ev.target === modalLayer && modalDismissible) closeModal();
@@ -3729,6 +3755,17 @@
     if (!modalLayer.classList.contains('hidden')) {
       if (key === 'Escape' && modalDismissible) { ev.preventDefault(); closeModal(); }
       return;
+    }
+    // Paged hex editing keys typed while nothing is focused (e.g. right after opening the
+    // file, before any click) still reach the viewer.
+    if (ev.target === document.body || ev.target === document.documentElement) {
+      var thk = activeTab();
+      if (thk && thk.big && thk.hex) {
+        var hk = ev.key;
+        var hexPlain = !ev.ctrlKey && !ev.metaKey && !ev.altKey && ((hk.length === 1 && /^[0-9a-fA-F]$/.test(hk)) || hk === 'ArrowUp' || hk === 'ArrowDown' || hk === 'ArrowLeft' || hk === 'ArrowRight' || hk === 'PageUp' || hk === 'PageDown' || hk === 'Home' || hk === 'End' || hk === ' ');
+        var hexCtrl = ev.ctrlKey && !ev.altKey && (/^[vVzZyYac]$/.test(hk) || hk === 'Home' || hk === 'End');
+        if (hexPlain || hexCtrl) { handleHexScrollKey(ev); return; }
+      }
     }
     if (key === 'F11') { ev.preventDefault(); toggleFullscreen(); return; }
     if (ctrl && (key === 'n' || key === 'N' || key === 't' || key === 'T')) { ev.preventDefault(); newUntitledTab(true); return; }
