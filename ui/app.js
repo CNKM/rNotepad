@@ -4680,41 +4680,27 @@
   function refreshAboutUpdate() {
     if (!aboutUpdateEls) return;
     var s = updateState;
-    var status = '';
-    var btnText = tr('检查更新');
+    var text = tr('已是最新版本');
     var disabled = false;
-    var primary = false;
-    var showProgress = false;
-    var pct = 0;
+    var hint = tr('点击检查更新');
+    var cls = '';
     if (s.phase === 'checking') {
-      status = tr('正在检查更新…'); btnText = tr('检查中…'); disabled = true;
-    } else if (s.phase === 'latest') {
-      status = tr('已是最新版本'); btnText = tr('重新检查');
-    } else if (s.phase === 'available') {
-      status = trf('发现新版本 {0}', 'v' + s.version); btnText = tr('下载更新'); primary = true;
+      text = tr('正在检查新版本…'); disabled = true; hint = ''; cls = 'busy';
     } else if (s.phase === 'downloading') {
-      status = trf('正在下载更新… {0}%', Math.round(s.percent || 0));
-      btnText = tr('下载中…'); disabled = true; showProgress = true; pct = s.percent || 0;
+      text = trf('正在下载更新… {0}%', Math.round(s.percent || 0)); disabled = true; hint = ''; cls = 'busy';
     } else if (s.phase === 'extracting') {
-      status = tr('正在解压更新…'); btnText = tr('正在更新…'); disabled = true; showProgress = true; pct = 100;
+      text = tr('正在解压更新…'); disabled = true; hint = ''; cls = 'busy';
     } else if (s.phase === 'ready') {
-      status = trf('新版本 {0} 已下载，重启后生效', 'v' + s.version);
-      btnText = tr('立即重启并更新'); primary = true;
+      text = trf('新版本 {0} 已就绪，点击更新', 'v' + s.version); cls = 'ready';
     } else if (s.phase === 'applying') {
-      status = tr('正在更新…'); btnText = tr('正在更新…'); disabled = true;
+      text = tr('正在更新…'); disabled = true; hint = ''; cls = 'busy';
     } else if (s.phase === 'error') {
-      status = updateErrorMessage(s); btnText = tr('重试');
-    } else {
-      status = tr('检查是否有新版本可用'); btnText = tr('检查更新');
+      text = tr('更新失败，点击重试'); cls = 'error'; hint = updateErrorMessage(s);
     }
-    aboutUpdateEls.status.textContent = status;
-    aboutUpdateEls.btn.textContent = btnText;
+    aboutUpdateEls.btn.textContent = text;
     aboutUpdateEls.btn.disabled = disabled;
-    aboutUpdateEls.btn.classList.toggle('primary', primary);
-    aboutUpdateEls.prog.classList.toggle('hidden', !showProgress);
-    if (showProgress) {
-      aboutUpdateEls.bar.style.width = Math.max(0, Math.min(100, pct)) + '%';
-    }
+    aboutUpdateEls.btn.className = 'about-update-pill' + (cls ? ' ' + cls : '');
+    aboutUpdateEls.btn.title = hint || '';
   }
 
   function onUpdateEvent(msg) {
@@ -4722,7 +4708,11 @@
     if (st === 'latest') {
       updateState = { phase: 'latest', version: msg.version || window.__version || '', tag: '', url: '', size: 0, percent: 0, code: '', detail: '' };
     } else if (st === 'available') {
-      updateState = { phase: 'available', version: msg.version || '', tag: msg.tag || '', url: msg.url || '', size: msg.size || 0, percent: 0, code: '', detail: '' };
+      // A newer release is available: start downloading right away (no extra button).
+      updateState = { phase: 'downloading', version: msg.version || '', tag: msg.tag || '', url: msg.url || '', size: msg.size || 0, percent: 0, code: '', detail: '' };
+      refreshAboutUpdate();
+      host({ cmd: 'updateDownload', url: msg.url || '', version: msg.version || '', tag: msg.tag || '', size: msg.size || 0 });
+      return;
     } else if (st === 'downloading') {
       if (updateState.phase !== 'downloading') {
         updateState = { phase: 'downloading', version: updateState.version || '', tag: updateState.tag || '', url: updateState.url || '', size: updateState.size || 0, percent: 0, code: '', detail: '' };
@@ -4732,7 +4722,10 @@
       updateState.phase = 'extracting';
     } else if (st === 'ready') {
       updateState = { phase: 'ready', version: msg.version || updateState.version || '', tag: msg.tag || updateState.tag || '', url: '', size: 0, percent: 100, code: '', detail: '' };
-      showToast(trf('新版本 {0} 已下载，可在“设置 → 关于”中重启更新', 'v' + updateState.version));
+      refreshAboutUpdate();
+      // Download finished: start updating immediately. Unsaved tabs still get a save prompt.
+      beginUpdateInstall();
+      return;
     } else if (st === 'error') {
       var wasApplying = updateState.phase === 'applying';
       var prevVersion = updateState.version || '';
@@ -4794,7 +4787,7 @@
       buttons: [
         { label: tr('全部保存并更新'), primary: true, onClick: function () { saveAllAndUpdate(dirtyTabs); } },
         { label: tr('放弃并更新'), onClick: function () { applyUpdateNow(); } },
-        { label: tr('取消'), onClick: function () {} }
+        { label: tr('取消'), onClick: function () { showToast(tr('已取消更新')); } }
       ]
     });
   }
@@ -4802,7 +4795,6 @@
   function onAboutUpdateClick() {
     var s = updateState;
     if (s.phase === 'checking' || s.phase === 'downloading' || s.phase === 'extracting' || s.phase === 'applying') return;
-    if (s.phase === 'available') { startUpdateDownload(s); return; }
     if (s.phase === 'ready') { beginUpdateInstall(); return; }
     if (s.phase === 'error' && s.url) { startUpdateDownload(s); return; }
     startUpdateCheck();
@@ -4832,17 +4824,9 @@
           '<div class="about-head">' +
             '<div class="about-logo">' + GLYPH + '</div>' +
             '<div class="about-head-text">' +
-              '<div class="about-title">rNotepad <span class="about-ver">v' + escapeHtml(window.__version || '0.0.0') + '</span></div>' +
+              '<div class="about-title">rNotepad <span class="about-ver">v' + escapeHtml(window.__version || '0.0.0') + '</span><button class="about-update-pill" id="aboutUpdateBtn" type="button"></button></div>' +
               '<div class="about-sub">' + escapeHtml(tr('轻量文本与 Markdown 编辑器 · Rust + WebView2')) + '</div>' +
             '</div>' +
-          '</div>' +
-          '<div class="about-update">' +
-            '<div class="about-update-info">' +
-              '<div class="about-update-title">' + escapeHtml(tr('版本更新')) + '</div>' +
-              '<div class="about-update-status" id="aboutUpdateStatus"></div>' +
-              '<div class="about-progress hidden" id="aboutUpdateProgress"><div class="about-progress-bar" id="aboutUpdateBar"></div></div>' +
-            '</div>' +
-            '<button class="btn" id="aboutUpdateBtn"></button>' +
           '</div>' +
           '<div class="about-grid">' +
             '<div class="about-card">' +
@@ -4866,12 +4850,7 @@
             host({ cmd: 'openExternal', url: a.getAttribute('href') });
           });
         });
-        aboutUpdateEls = {
-          status: about.querySelector('#aboutUpdateStatus'),
-          btn: about.querySelector('#aboutUpdateBtn'),
-          prog: about.querySelector('#aboutUpdateProgress'),
-          bar: about.querySelector('#aboutUpdateBar')
-        };
+        aboutUpdateEls = { btn: about.querySelector('#aboutUpdateBtn') };
         aboutUpdateEls.btn.addEventListener('click', onAboutUpdateClick);
         body.appendChild(about);
         refreshAboutUpdate();
