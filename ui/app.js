@@ -2232,7 +2232,7 @@
   function renderAssocBody(body) {
     var note = document.createElement('p');
     note.className = 'assoc-note';
-    note.textContent = tr('点击「应用关联」会立即写入当前用户关联，并请求管理员权限写入系统级关联（UAC 确认）。若某扩展名已被 Windows「默认应用」锁定，双击仍会用系统默认程序打开，请右键该文件 → 打开方式 → 选择其他应用 → 始终使用此应用 选择 rNotepad。');
+    note.textContent = tr('勾选扩展名后点击「应用关联」，所选类型将直接用 rNotepad 打开。');
     body.appendChild(note);
     var actions = document.createElement('div'); actions.className = 'assoc-actions';
     var btnAll = document.createElement('button'); btnAll.className = 'btn'; btnAll.textContent = tr('全选');
@@ -2265,10 +2265,10 @@
       status.textContent = tr('正在写入关联…');
       request('assocApply', { all: ASSOC_EXTS, on: on, lang: state.settings.lang }, function (res) {
         if (res && res.ok) {
-          status.textContent = tr('已写入当前用户关联，请在 UAC 提示中确认以写入系统级关联…');
+          status.textContent = tr('已设为默认打开方式；请在 UAC 提示中确认以写入系统级关联…');
           setTimeout(function () { status.textContent = ''; refresh(); }, 3500);
         } else if (res && res.user) {
-          status.textContent = tr('已写入当前用户关联（未获得管理员权限，未写入系统级关联）');
+          status.textContent = tr('已设为当前用户的默认打开方式（未获得管理员权限，未写入系统级关联）');
           setTimeout(function () { status.textContent = ''; refresh(); }, 4000);
         } else {
           status.textContent = tr('关联写入失败');

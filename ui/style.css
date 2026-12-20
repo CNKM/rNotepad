@@ -777,7 +777,7 @@ body.maximized #app { border: none; }
 .about-list { margin: 0; padding-left: 18px; color: var(--fg); font-size: calc(14.5px * var(--ui-scale)); line-height: 1.95; }
 .about-list li::marker { color: var(--muted); }
 .assoc-note { font-size: calc(13.5px * var(--ui-scale)); color: var(--muted); line-height: 1.6; margin: 0 0 12px; }
-.assoc-actions { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+.assoc-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
 .assoc-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 12px; }
 .assoc-item { display: flex; align-items: center; gap: 8px; font-size: calc(14.5px * var(--ui-scale)); cursor: pointer; padding: 4px 6px; border-radius: 5px; }
 .assoc-item:hover { background: var(--hover); }
@@ -796,6 +796,8 @@ body.maximized #app { border: none; }
   cursor: pointer;
   font-size: calc(13px * var(--ui-scale));
   font-family: inherit;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 .btn:hover { background: var(--hover); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
