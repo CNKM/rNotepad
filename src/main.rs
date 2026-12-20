@@ -22,6 +22,7 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const I18N_JS: &str = include_str!("../ui/i18n.js");
+const HIGHLIGHT_JS: &str = include_str!("../ui/highlight.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 
 fn build_html(store_json: &str) -> String {
@@ -32,6 +33,7 @@ fn build_html(store_json: &str) -> String {
         .replace("/*__STYLE__*/", STYLE_CSS)
         .replace("/*__MARKDOWN_JS__*/", MARKDOWN_JS)
         .replace("/*__I18N__*/", I18N_JS)
+        .replace("/*__HIGHLIGHT_JS__*/", HIGHLIGHT_JS)
         .replace("/*__STORE__*/", &safe_store)
         .replace("/*__SYS_ACCENT__*/", &format!("\"{}\"", sys_accent))
         .replace("/*__VERSION__*/", &format!("\"{}\"", env!("CARGO_PKG_VERSION")))
@@ -1484,7 +1486,7 @@ fn main() -> wry::Result<()> {
                         _ => ("支持的文件", "所有文件"),
                     };
                     let files = rfd::FileDialog::new()
-                        .add_filter(f_supported, &["md", "markdown", "mdown", "mkd", "txt", "log", "json", "xml", "yaml", "yml", "toml", "ini", "csv", "js", "ts", "css", "html", "rs", "py", "c", "h", "cpp"])
+                        .add_filter(f_supported, &["md", "markdown", "mdown", "mkd", "txt", "log", "ini", "cfg", "conf", "json", "xml", "yaml", "yml", "toml", "csv", "html", "htm", "css", "js", "ts", "py", "rs", "c", "h", "cpp", "java", "sql", "bat", "cmd", "ps1"])
                         .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
                         .add_filter(f_all, &["*"])
                         .pick_files();

@@ -27,6 +27,8 @@
   var editorWrap = $('editorWrap');
   var currentLineEl = $('currentLine');
   var textEditor = $('textEditor');
+  var hlLayer = $('hlLayer');
+  var hlSourceLayer = $('hlSourceLayer');
   var mdSourcePane = $('mdSourcePane');
   var mdToolbarEl = $('mdToolbar');
   var sourceEditorEl = $('sourceEditor');
@@ -68,7 +70,7 @@
   var DEFAULT_SETTINGS = {
     theme: 'dark', accent: '#4da3ff',
     wordWrap: true, spellCheck: false, mdAutoContinueLists: true, mdToolbar: true,
-    lineHighlighter: true, lineNumbers: true,
+    lineHighlighter: true, lineNumbers: true, syntaxHighlight: true,
     fontFamily: 'Consolas', fontSize: 14, fontStyle: 'normal', fontWeight: 'normal',
     lineEnding: 'crlf', encoding: 'utf-8', decoding: 'auto', tabBehavior: 'default',
     searchEngine: 'bing', customSearchUrl: '',
@@ -406,6 +408,8 @@
         tab.external = null;
         recomputeDirty(tab);
         addRecent(res.path);
+        // Content changed while the save was in flight (or a second save was dropped): save again.
+        if (tab.dirty && state.tabs.indexOf(tab) >= 0) scheduleAutoSave(tab);
         var newKind = isMdPath(res.path) ? 'md' : (isHtmlPath(res.path) ? 'html' : 'text');
         if (newKind !== tab.kind) {
           tab.kind = newKind;
@@ -453,7 +457,13 @@
       });
       return;
     }
-    if (tab.dirty && tab.path) saveTab(tab);
+    if (tab.dirty && tab.path) {
+      // Close only after the save succeeds; on failure the tab stays open and the error dialog shows.
+      tab._afterSave = function () { reallyCloseTab(id); };
+      tab._afterSaveCancel = null;
+      saveTab(tab);
+      return;
+    }
     reallyCloseTab(id);
   }
 
@@ -481,8 +491,13 @@
     if (!targets.length) return;
     var hasUnsavedUntitled = targets.some(function (t) { return t.dirty && !t.path; });
     function doClose() {
-      targets.forEach(function (t) { if (t.dirty && t.path) saveTab(t); });
-      targets.forEach(function (t) { reallyCloseTab(t.id); });
+      targets.forEach(function (t) {
+        if (t.dirty && t.path) {
+          t._afterSave = function () { reallyCloseTab(t.id); };
+          t._afterSaveCancel = null;
+          saveTab(t);
+        } else reallyCloseTab(t.id);
+      });
     }
     if (hasUnsavedUntitled) {
       showDialog({
@@ -559,11 +574,26 @@
     stExternal.textContent = tab.external === 'missing' ? tr('文件已移动、重命名或删除') : tr('文件已被外部修改');
   }
 
+  // Line-start offsets cache (rebuilt lazily when the text changes) — keeps line/column
+  // lookups O(log n) instead of slicing the whole text on every keystroke.
+  var lineStartsCache = { text: null, starts: null };
+  function getLineStarts(text) {
+    if (lineStartsCache.text === text && lineStartsCache.starts) return lineStartsCache.starts;
+    var starts = [0], idx = -1;
+    while ((idx = text.indexOf('\n', idx + 1)) !== -1) starts.push(idx + 1);
+    lineStartsCache = { text: text, starts: starts };
+    return starts;
+  }
   function lineColAt(text, pos) {
-    var upto = text.slice(0, pos);
-    var line = upto.split('\n').length;
-    var lastNl = upto.lastIndexOf('\n');
-    return { line: line, col: pos - lastNl };
+    var starts = getLineStarts(text);
+    if (pos > text.length) pos = text.length;
+    if (pos < 0) pos = 0;
+    var lo = 0, hi = starts.length - 1;
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= pos) lo = mid; else hi = mid - 1;
+    }
+    return { line: lo + 1, col: pos - starts[lo] + 1 };
   }
 
   // ================= apply tab to UI =================
@@ -611,9 +641,10 @@
     viewerEl.classList.remove('hidden');
     contentEl.style.fontSize = (15 * tab.zoom) + 'px';
     if (split) {
-      if (sourceEditorEl.value !== tab.text) sourceEditorEl.value = tab.text;
+      if (sourceEditorEl.value !== tab.text) { sourceEditorEl.value = tab.text; if (HL) HL.resetCache(); }
       sourceEditorEl.style.fontFamily = fontStack(state.settings.fontFamily);
       sourceEditorEl.style.fontSize = Math.max(8, state.settings.fontSize * tab.zoom) + 'px';
+      scheduleSourceHl();
     }
     renderMdContent(tab);
     updateMdToolbarVisibility();
@@ -661,10 +692,11 @@
     measureMirror.style.fontStyle = s.fontStyle;
     measureMirror.style.lineHeight = lh + 'px';
     if (!s.lineHighlighter) currentLineEl.classList.add('hidden');
+    scheduleTextHl();
   }
 
   function loadEditorForTab(tab) {
-    if (textEditor.value !== tab.text) textEditor.value = tab.text;
+    if (textEditor.value !== tab.text) { textEditor.value = tab.text; if (HL) HL.resetCache(); }
     applyEditorStyle(tab);
     editorMetrics.heights = null;
     editorMetrics.prefix = null;
@@ -673,6 +705,7 @@
     textEditor.scrollTop = tab.scrollTop || 0;
     syncGutterScroll();
     updateCurrentLine();
+    renderTextHl();
     updateStatusBar();
     updateTitle();
   }
@@ -702,13 +735,32 @@
     return heights;
   }
 
+  var gutterVirtual = false;
+  var gutterWinFirst = -1;
+
   function updateGutter() {
     var tab = activeTab();
     if (!tab || tab.kind !== 'text') return;
     var s = state.settings;
     if (!s.lineNumbers) return;
-    var lines = tab.text.split('\n');
+    var text = tab.text;
+    var starts = getLineStarts(text);
+    var n = starts.length;
     var lh = editorMetrics.lineHeight;
+    if (n > 3000) {
+      // Large file: only the visible line numbers are rendered (keeps typing and
+      // scrolling fast even for 100k+ line files).
+      editorMetrics.heights = null;
+      editorMetrics.prefix = null;
+      gutterVirtual = true;
+      gutterWinFirst = -1;
+      renderGutterWindow();
+      syncGutterScroll();
+      updateCurrentLine();
+      return;
+    }
+    gutterVirtual = false;
+    var lines = text.split('\n');
     var heights = null;
     if (s.wordWrap && lines.length <= 3000) heights = measureWrappedLines(lines);
     editorMetrics.heights = heights;
@@ -720,12 +772,31 @@
     } else editorMetrics.prefix = null;
     var parts = [];
     if (heights) {
-      for (var a = 0; a < lines.length; a++) parts.push('<div class="ln" style="height:' + heights[a] + 'px;line-height:' + lh + 'px">' + (a + 1) + '</div>');
+      for (var a = 0; a < lines.length; a++) parts.push('<div class="ln" data-line="' + a + '" style="height:' + heights[a] + 'px;line-height:' + lh + 'px">' + (a + 1) + '</div>');
     } else {
-      for (var b = 0; b < lines.length; b++) parts.push('<div class="ln" style="height:' + lh + 'px;line-height:' + lh + 'px">' + (b + 1) + '</div>');
+      for (var b = 0; b < lines.length; b++) parts.push('<div class="ln" data-line="' + b + '" style="height:' + lh + 'px;line-height:' + lh + 'px">' + (b + 1) + '</div>');
     }
     lineGutterInner.innerHTML = parts.join('');
     syncGutterScroll();
+    updateCurrentLine();
+  }
+
+  // Windowed gutter for large files: renders only the visible lines plus a small buffer.
+  function renderGutterWindow() {
+    var tab = activeTab();
+    if (!tab || tab.kind !== 'text') return;
+    var n = getLineStarts(tab.text).length;
+    var lh = editorMetrics.lineHeight;
+    var first = Math.max(0, Math.floor((textEditor.scrollTop - editorMetrics.padTop) / lh) - 4);
+    if (first === gutterWinFirst && lineGutterInner.children.length) return;
+    gutterWinFirst = first;
+    var count = Math.ceil(textEditor.clientHeight / lh) + 8;
+    var last = Math.min(n - 1, first + count);
+    var parts = [];
+    if (first > 0) parts.push('<div style="height:' + (first * lh) + 'px"></div>');
+    for (var a = first; a <= last; a++) parts.push('<div class="ln" data-line="' + a + '" style="height:' + lh + 'px;line-height:' + lh + 'px">' + (a + 1) + '</div>');
+    if (last < n - 1) parts.push('<div style="height:' + ((n - 1 - last) * lh) + 'px"></div>');
+    lineGutterInner.innerHTML = parts.join('');
     updateCurrentLine();
   }
 
@@ -733,10 +804,174 @@
     lineGutterInner.style.transform = 'translateY(' + (editorMetrics.padTop - textEditor.scrollTop) + 'px)';
   }
 
+  // ================= syntax highlighting overlay =================
+  var HL = window.__hl || null;
+  var hlRaf = 0;
+  var hlSourceRaf = 0;
+  var HL_FULL_MAX = 60000; // full-document render below this size; above it only the visible window is rendered
+  var hlEditStart = 0;
+
+  function hlActive() { return !!(HL && state.settings.syntaxHighlight); }
+
+  // Mirror the textarea's text metrics onto the backdrop layer so both wrap identically.
+  function copyHlStyle(ta, layer) {
+    var cs = getComputedStyle(ta);
+    layer.style.fontFamily = cs.fontFamily;
+    layer.style.fontSize = cs.fontSize;
+    layer.style.fontWeight = cs.fontWeight;
+    layer.style.fontStyle = cs.fontStyle;
+    layer.style.lineHeight = cs.lineHeight;
+    layer.style.padding = cs.padding;
+    layer.style.border = cs.borderTopWidth + ' solid transparent';
+    layer.style.tabSize = cs.tabSize;
+    layer.style.letterSpacing = cs.letterSpacing;
+    layer.style.whiteSpace = cs.whiteSpace;
+    layer.style.overflowWrap = cs.overflowWrap;
+    layer.style.wordBreak = cs.wordBreak;
+    layer.style.direction = cs.direction;
+    layer.style.width = Math.max(0, ta.clientWidth) + 'px';
+  }
+
+  function syncHlScroll(ta, layer) {
+    layer.style.transform = 'translate(' + (-ta.scrollLeft) + 'px,' + (-ta.scrollTop) + 'px)';
+  }
+
+  // opts (text editor only): { lh, padTop, heights, prefix } from the gutter metrics.
+  // Small files are highlighted as a whole; large files render just the visible line
+  // window (see HL.window) so typing and scrolling stay responsive.
+  function paintHl(ta, layer, lang, opts) {
+    if (!layer) return false;
+    var on = hlActive() && !!lang && !ta.classList.contains('composing');
+    if (!on) {
+      layer.innerHTML = '';
+      layer.style.visibility = 'hidden';
+      ta.classList.remove('hl-on');
+      return false;
+    }
+    copyHlStyle(ta, layer);
+    var text = ta.value;
+    if (text.length <= HL_FULL_MAX) {
+      layer.innerHTML = HL.highlight(text, lang) + '\n';
+    } else {
+      var starts = getLineStarts(text);
+      var n = starts.length;
+      opts = opts || {};
+      var lh = opts.lh || parseFloat(getComputedStyle(ta).lineHeight) || 20;
+      var padTop = opts.padTop == null ? (parseFloat(getComputedStyle(ta).paddingTop) || 0) : opts.padTop;
+      var usePrefix = !!(opts.heights && opts.prefix && opts.prefix.length > n);
+      if (opts.lh !== undefined && state.settings.wordWrap && !usePrefix) {
+        // Wrapped lines above the window would shift the overlay; window rendering is
+        // only safe when nothing wraps (checked cheaply from the textarea scroll height).
+        var padBottom = parseFloat(getComputedStyle(ta).paddingBottom) || 0;
+        if (ta.scrollHeight > n * lh + padTop + padBottom + 4) {
+          layer.innerHTML = '';
+          layer.style.visibility = 'hidden';
+          ta.classList.remove('hl-on');
+          return false;
+        }
+      }
+      var top = ta.scrollTop, bottom = top + ta.clientHeight;
+      var first, last;
+      if (usePrefix) {
+        var pre = opts.prefix;
+        var lo = 0, hi = n - 1;
+        while (lo < hi) { var mid = (lo + hi) >> 1; if (pre[mid + 1] <= top - padTop) lo = mid + 1; else hi = mid; }
+        first = Math.max(0, lo - 20);
+        var lo2 = 0, hi2 = n - 1;
+        while (lo2 < hi2) { var mid2 = (lo2 + hi2 + 1) >> 1; if (pre[mid2] <= bottom - padTop) lo2 = mid2; else hi2 = mid2 - 1; }
+        last = Math.min(n - 1, lo2 + 20);
+      } else {
+        first = Math.max(0, Math.floor((top - padTop) / lh) - 20);
+        last = Math.min(n - 1, Math.ceil((bottom - padTop) / lh) + 20);
+      }
+      if (last < first) last = first;
+      var w = HL.window(text, lang, starts, first, last);
+      var spacer = usePrefix ? opts.prefix[w.startLine] : (w.startLine * lh);
+      layer.innerHTML = (spacer > 0 ? '<div style="height:' + spacer + 'px"></div>' : '') + w.html + '\n';
+    }
+    layer.style.visibility = 'visible';
+    ta.classList.add('hl-on');
+    syncHlScroll(ta, layer);
+    return true;
+  }
+
+  function textHlLang() {
+    var tab = activeTab();
+    if (!tab || tab.kind !== 'text' || !tab.path || !HL) return null;
+    return HL.langForPath(tab.path);
+  }
+
+  function renderTextHl() {
+    var tab = activeTab();
+    if (!tab || tab.kind !== 'text') return;
+    paintHl(textEditor, hlLayer, textHlLang(), {
+      lh: editorMetrics.lineHeight, padTop: editorMetrics.padTop,
+      heights: editorMetrics.heights, prefix: editorMetrics.prefix
+    });
+  }
+
+  function scheduleTextHl() {
+    if (hlRaf) return;
+    hlRaf = requestAnimationFrame(function () { hlRaf = 0; renderTextHl(); });
+  }
+
+  function sourceHlLang() {
+    var tab = activeTab();
+    if (!tab || !isRichKind(tab.kind) || tab.mode !== 'split') return null;
+    return tab.kind === 'html' ? 'html' : 'md';
+  }
+
+  function renderSourceHl() {
+    paintHl(sourceEditorEl, hlSourceLayer, sourceHlLang());
+  }
+
+  function scheduleSourceHl() {
+    if (hlSourceRaf) return;
+    hlSourceRaf = requestAnimationFrame(function () { hlSourceRaf = 0; renderSourceHl(); });
+  }
+
+  textEditor.addEventListener('beforeinput', function (ev) {
+    hlEditStart = textEditor.selectionStart;
+    if (HL && ev && ev.inputType === 'historyUndo') HL.resetCache();
+  });
+  sourceEditorEl.addEventListener('beforeinput', function (ev) {
+    hlEditStart = sourceEditorEl.selectionStart;
+    if (HL && ev && ev.inputType === 'historyUndo') HL.resetCache();
+  });
+
+  textEditor.addEventListener('compositionstart', function () {
+    textEditor.classList.add('composing');
+    if (hlLayer) hlLayer.style.visibility = 'hidden';
+  });
+  textEditor.addEventListener('compositionend', function () {
+    textEditor.classList.remove('composing');
+    if (HL) HL.invalidateFrom(Math.min(hlEditStart, textEditor.selectionStart));
+    scheduleTextHl();
+  });
+  sourceEditorEl.addEventListener('compositionstart', function () {
+    sourceEditorEl.classList.add('composing');
+    if (hlSourceLayer) hlSourceLayer.style.visibility = 'hidden';
+  });
+  sourceEditorEl.addEventListener('compositionend', function () {
+    sourceEditorEl.classList.remove('composing');
+    if (HL) HL.invalidateFrom(Math.min(hlEditStart, sourceEditorEl.selectionStart));
+    scheduleSourceHl();
+  });
+  window.addEventListener('resize', function () {
+    scheduleTextHl();
+    scheduleSourceHl();
+  });
+
   function lineIndexAt(text, pos) {
-    var lineIdx = 0, idx = -1;
-    while ((idx = text.indexOf('\n', idx + 1)) !== -1 && idx < pos) lineIdx++;
-    return lineIdx;
+    var starts = getLineStarts(text);
+    if (pos > text.length) pos = text.length;
+    if (pos < 0) pos = 0;
+    var lo = 0, hi = starts.length - 1;
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= pos) lo = mid; else hi = mid - 1;
+    }
+    return lo;
   }
 
   function updateCurrentLine() {
@@ -760,7 +995,7 @@
     currentLineEl.classList.remove('hidden');
     var prev = lineGutterInner.querySelector('.ln.current');
     if (prev) prev.classList.remove('current');
-    var cur = lineGutterInner.children[lineIdx];
+    var cur = lineGutterInner.querySelector('.ln[data-line="' + lineIdx + '"]');
     if (cur) cur.classList.add('current');
   }
 
@@ -768,12 +1003,14 @@
     var tab = activeTab();
     if (!tab || tab.kind !== 'text') return;
     tab.text = textEditor.value;
+    if (HL) HL.invalidateFrom(Math.min(hlEditStart, textEditor.selectionStart));
     recomputeDirty(tab);
     renderTabs();
     updateStatusBar();
     updateTitleSoon();
     scheduleGutterUpdate();
     updateCurrentLine();
+    scheduleTextHl();
     scheduleAutoSave(tab);
     scheduleSessionSave();
   }
@@ -788,6 +1025,9 @@
     var tab = activeTab();
     if (!tab || tab.kind !== 'text') return;
     syncGutterScroll();
+    if (hlLayer) syncHlScroll(textEditor, hlLayer);
+    if (gutterVirtual) renderGutterWindow();
+    if (hlLayer && textEditor.classList.contains('hl-on') && textEditor.value.length > HL_FULL_MAX) scheduleTextHl();
     updateCurrentLine();
     tab.scrollTop = textEditor.scrollTop;
   });
@@ -969,18 +1209,32 @@
       contentEl.classList.remove('html-mode');
       contentEl.classList.add('editing');
       contentEl.innerHTML = '';
+      var srcWrap = document.createElement('div');
+      srcWrap.className = 'html-source-wrap';
+      var srcLayer = document.createElement('pre');
+      srcLayer.className = 'hl-layer';
+      srcLayer.setAttribute('aria-hidden', 'true');
       var ta = document.createElement('textarea');
       ta.className = 'html-source-editor';
       ta.spellcheck = false;
       ta.value = tab.text;
       ta.style.fontFamily = fontStack(state.settings.fontFamily);
       ta.style.fontSize = Math.max(8, state.settings.fontSize * (tab.zoom || 1)) + 'px';
+      var srcRaf = 0;
+      var paintSrc = function () { paintHl(ta, srcLayer, 'html'); };
+      var scheduleSrc = function () {
+        if (srcRaf) return;
+        srcRaf = requestAnimationFrame(function () { srcRaf = 0; paintSrc(); });
+      };
+      ta.addEventListener('beforeinput', function () { hlEditStart = ta.selectionStart; });
       ta.addEventListener('input', function () {
         tab.text = ta.value;
+        if (HL) HL.invalidateFrom(Math.min(hlEditStart, ta.selectionStart));
         recomputeDirty(tab);
         renderTabs();
         updateStatusBar();
         updateTitleSoon();
+        scheduleSrc();
         scheduleAutoSave(tab);
         scheduleSessionSave();
         clearTimeout(previewTimer);
@@ -989,7 +1243,14 @@
           if (t && t.kind === 'html') { state.headings = extractHtmlHeadings(t.text); buildOutline(); }
         }, 150);
       });
-      contentEl.appendChild(ta);
+      ta.addEventListener('scroll', function () { syncHlScroll(ta, srcLayer); });
+      ta.addEventListener('compositionstart', function () { ta.classList.add('composing'); srcLayer.style.visibility = 'hidden'; });
+      ta.addEventListener('compositionend', function () { ta.classList.remove('composing'); scheduleSrc(); });
+      srcWrap.appendChild(srcLayer);
+      srcWrap.appendChild(ta);
+      contentEl.appendChild(srcWrap);
+      if (HL) HL.resetCache();
+      paintSrc();
       buildOutline();
       updateStatusBar();
       return;
@@ -1081,6 +1342,10 @@
     var vmax = viewerEl.scrollHeight - viewerEl.clientHeight;
     viewerEl.scrollTop = ratio * Math.max(0, vmax);
     setTimeout(function () { if (scrollSyncLock === 'editor') scrollSyncLock = null; }, 90);
+  });
+  sourceEditorEl.addEventListener('scroll', function () {
+    if (hlSourceLayer) syncHlScroll(sourceEditorEl, hlSourceLayer);
+    if (sourceEditorEl.classList.contains('hl-on') && sourceEditorEl.value.length > HL_FULL_MAX) scheduleSourceHl();
   });
 
   function setMdMode(mode) {
@@ -1231,6 +1496,8 @@
     var tab = activeTab();
     if (!tab || !isRichKind(tab.kind) || tab.mode !== 'split') return;
     tab.text = sourceEditorEl.value;
+    if (HL) HL.invalidateFrom(Math.min(hlEditStart, sourceEditorEl.selectionStart));
+    scheduleSourceHl();
     recomputeDirty(tab);
     renderTabs();
     updateStatusBar();
@@ -2077,6 +2344,7 @@
         { key: 'spellCheck', label: tr('拼写检查'), type: 'switch', desc: tr('高亮拼写错误') },
         { key: 'lineHighlighter', label: tr('行高亮'), type: 'switch', desc: tr('高亮当前行') },
         { key: 'lineNumbers', label: tr('显示行号'), type: 'switch', desc: tr('左侧显示行号') },
+        { key: 'syntaxHighlight', label: tr('语法高亮'), type: 'switch', desc: tr('按文件类型着色显示代码') },
         { key: 'mdAutoContinueLists', label: tr('Markdown 列表自动续行'), type: 'switch', desc: tr('回车自动延续列表标记') },
         { key: 'mdToolbar', label: tr('显示 Markdown 工具栏'), type: 'switch', desc: tr('分屏编辑时显示格式工具栏') },
         { group: tr('字体') },
@@ -2375,7 +2643,9 @@
         active: state.tabs.findIndex(function (t) { return t.id === state.activeId; }),
         tabs: state.tabs.map(function (t) {
           var o = { path: t.path, name: t.name, kind: t.kind, encoding: t.encoding, lineEnding: t.lineEnding, zoom: t.zoom };
-          if (!t.path || t.dirty) o.text = t.text;
+          // Large dirty files are not embedded in the session snapshot (they would be
+          // re-serialised on every edit pause); they are re-read from disk on restore.
+          if (!t.path || (t.dirty && t.text.length <= 200000)) o.text = t.text;
           return o;
         })
       };
@@ -2560,6 +2830,7 @@
       var w = startW + (e2.clientX - startX);
       w = Math.max(160, Math.min(mainW - 220, w));
       mdSourcePane.style.flex = '0 0 ' + w + 'px';
+      scheduleSourceHl();
     }
     function onUp() {
       document.removeEventListener('mousemove', onMove);

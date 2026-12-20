@@ -36,13 +36,17 @@
       <div id="gutterSep"></div>
       <div id="editorWrap">
         <div id="currentLine" class="hidden"></div>
+        <pre id="hlLayer" class="hl-layer" aria-hidden="true"></pre>
         <textarea id="textEditor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off"></textarea>
       </div>
     </div>
 
     <div id="mdSourcePane" class="pane hidden">
       <div id="mdToolbar" class="md-toolbar hidden"></div>
-      <textarea id="sourceEditor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      <div id="mdSourceWrap">
+        <pre id="hlSourceLayer" class="hl-layer" aria-hidden="true"></pre>
+        <textarea id="sourceEditor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      </div>
     </div>
 
     <div id="splitter" class="hidden"></div>
@@ -109,6 +113,9 @@
 </script>
 <script>
 /*__I18N__*/
+</script>
+<script>
+/*__HIGHLIGHT_JS__*/
 </script>
 <script>
 window.__store = /*__STORE__*/;

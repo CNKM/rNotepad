@@ -25,6 +25,14 @@
 
 ![分屏编辑：左侧源码 + 右侧实时预览](docs/screenshots/split.png)
 
+### 语法高亮
+- 按扩展名自动识别语言：JS / TS、Python、Rust、C / H / C++、Java、SQL、PowerShell、BAT / CMD、HTML / XML、CSS、JSON、YAML、TOML、INI / CFG / CONF、CSV、LOG
+- 分屏源码（Markdown / HTML）与 HTML 源码编辑同样着色
+- 深色 / 浅色主题各一套配色；设置 → 编辑器 → 「语法高亮」开关（默认开启）
+- 大文件按可视区域窗口化着色（只渲染屏幕附近的行），2 MB / 9 万行的文件也能流畅着色与编辑
+
+![语法高亮：JavaScript 代码着色](docs/screenshots/highlight.png)
+
 ### HTML 预览
 - 打开 `.html` / `.htm` 默认进入预览视图
 - `F2` 源码编辑、`F3` 分屏（源码 + 实时预览）、`Esc` 退出
@@ -114,6 +122,7 @@ build.rs         把 assets/rnotepad.ico 转成 .res 并注入图标与版本资
 ui/index.html    页面骨架（构建时内嵌 CSS / JS / 设置快照 / 版本号）
 ui/style.css     样式（主题变量、毛玻璃、布局）
 ui/markdown.js   自包含 GFM Markdown 渲染器
+ui/highlight.js  语法高亮（自包含词法分析器，无依赖）
 ui/i18n.js       界面翻译词典（English / 日本語）
 ui/app.js        前端逻辑：标签、编辑器、预览、查找替换、设置、菜单、快捷键
 assets/          图标资源（主图标 rnotepad.ico、25 个文件类型图标 ext_*.ico、48×48 RGBA 窗口图标）

@@ -25,6 +25,14 @@ Rust + WebView2 で作られた軽量な Windows デスクトップ用テキス�
 
 ![分割編集：左にソース、右にライブプレビュー](docs/screenshots/ja/split.png)
 
+### シンタックスハイライト
+- 拡張子から言語を自動判別：JS / TS、Python、Rust、C / H / C++、Java、SQL、PowerShell、BAT / CMD、HTML / XML、CSS、JSON、YAML、TOML、INI / CFG / CONF、CSV、LOG
+- 分割表示のソース（Markdown / HTML）と HTML ソース編集も色分け
+- ダーク / ライトテーマ各々の配色。設定 → エディター → 「シンタックスハイライト」でオン / オフ（既定はオン）
+- 大きなファイルは表示領域のみをウィンドウ描画してハイライト。数 MB・10 万行級のファイルでも滑らかに色分け・編集できます
+
+![シンタックスハイライト：JavaScript コード](docs/screenshots/ja/highlight.png)
+
 ### HTML プレビュー
 - `.html` / `.htm` は既定でプレビュー表示
 - `F2` でソース編集、`F3` で分割（ソース + ライブプレビュー）、`Esc` で終了
@@ -114,6 +122,7 @@ build.rs         assets/rnotepad.ico を .res に変換し、アイコンとバ�
 ui/index.html    ページの骨組み（CSS / JS / 設定スナップショット / バージョンはビルド時に埋め込み）
 ui/style.css     スタイル（テーマ変数、すりガラス、レイアウト）
 ui/markdown.js   自己完結型の GFM Markdown レンダラー
+ui/highlight.js  シンタックスハイライト（自己完結型トークナイザー、依存なし）
 ui/i18n.js       UI 翻訳辞書（English / 日本語）
 ui/app.js        フロントエンド：タブ、エディター、プレビュー、検索と置換、設定、メニュー、ショートカット
 assets/          アイコンリソース（メインアイコン rnotepad.ico、25 個のファイル種類アイコン ext_*.ico、48×48 RGBA ウィンドウアイコン）

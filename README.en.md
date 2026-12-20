@@ -25,6 +25,14 @@ A lightweight Windows desktop text / Markdown / HTML editor built with Rust + We
 
 ![Split edit: source on the left + live preview on the right](docs/screenshots/en/split.png)
 
+### Syntax highlighting
+- Language detected by file extension: JS / TS, Python, Rust, C / H / C++, Java, SQL, PowerShell, BAT / CMD, HTML / XML, CSS, JSON, YAML, TOML, INI / CFG / CONF, CSV, LOG
+- Markdown / HTML source in split view and the HTML source editor are highlighted too
+- Separate palettes for dark and light themes; toggle in Settings → Editor → Syntax highlighting (on by default)
+- Large files are highlighted in a visible-area window only, so multi-megabyte files (100k+ lines) stay smooth to highlight and edit
+
+![Syntax highlighting: JavaScript code](docs/screenshots/en/highlight.png)
+
 ### HTML preview
 - `.html` / `.htm` files open in preview view by default
 - `F2` source edit, `F3` split (source + live preview), `Esc` to exit
@@ -114,6 +122,7 @@ build.rs         Converts assets/rnotepad.ico into a .res and injects icon + ver
 ui/index.html    Page skeleton (CSS / JS / settings snapshot / version are inlined at build time)
 ui/style.css     Styles (theme variables, acrylic, layout)
 ui/markdown.js   Self-contained GFM Markdown renderer
+ui/highlight.js  Syntax highlighter (self-contained tokenizer, no dependencies)
 ui/i18n.js       UI translation dictionary (English / Japanese)
 ui/app.js        Front-end logic: tabs, editor, preview, find & replace, settings, menus, shortcuts
 assets/          Icon resources (main icon rnotepad.ico, 25 file-type icons ext_*.ico, 48×48 RGBA window icons)
