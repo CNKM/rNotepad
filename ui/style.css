@@ -450,7 +450,18 @@ body.maximized #app { border: none; }
 .hex-row.hit { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .hex-row.hit-cur { background: color-mix(in srgb, var(--accent) 38%, transparent); }
 .hex-row::selection { background: var(--sel); }
+.hex-sel { background: color-mix(in srgb, var(--accent) 45%, transparent); }
 .hex-caret { background: var(--accent); color: var(--editor-bg); border-radius: 1px; }
+#bigTextWrap { flex: 1; position: relative; min-width: 0; overflow: hidden; }
+#bigTextScroll { position: absolute; inset: 0; overflow: auto; outline: none; color: var(--fg); }
+#bigTextSizer { width: 1px; pointer-events: none; }
+#bigTextRows { position: absolute; left: 0; top: 0; white-space: pre; }
+.bt-row { white-space: pre; padding: 0 18px 0 10px; }
+.bt-row.current { background: var(--line-hl); }
+.bt-row.hit { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.bt-row::selection { background: var(--sel); }
+.bt-hit { background: color-mix(in srgb, var(--accent) 38%, transparent); }
+.bt-hit-cur { background: color-mix(in srgb, var(--accent) 68%, transparent); }
 
 /* ---------- syntax highlighting overlay ---------- */
 .hl-layer {
