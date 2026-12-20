@@ -446,9 +446,11 @@ body.maximized #app { border: none; }
 #hexRows { position: absolute; left: 0; top: 0; white-space: pre; }
 .hex-row { white-space: pre; padding: 0 18px 0 10px; }
 .hex-row.current { background: var(--line-hl); }
+.hex-row.edited { background: rgba(240, 180, 41, 0.16); }
 .hex-row.hit { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .hex-row.hit-cur { background: color-mix(in srgb, var(--accent) 38%, transparent); }
 .hex-row::selection { background: var(--sel); }
+.hex-caret { background: var(--accent); color: var(--editor-bg); border-radius: 1px; }
 
 /* ---------- syntax highlighting overlay ---------- */
 .hl-layer {

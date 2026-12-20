@@ -269,8 +269,14 @@ window.__i18n = {
     '已取消退出': 'Exit cancelled',
     '二进制': 'Binary',
     '二进制文件，只读': 'Binary file, read-only',
-    '二进制文件仅供查看，无法保存': 'Binary files are view-only and cannot be saved',
     '二进制视图不支持替换': 'Replace is not available in the binary view',
+    '二进制视图不支持正则查找': 'Regex search is not available in the binary view',
+    '剪贴板内容不是有效的十六进制数据': 'Clipboard does not contain valid hexadecimal data',
+    '剪贴板十六进制位数为奇数': 'Clipboard has an odd number of hex digits',
+    '第 {0} 行十六进制位数为奇数': 'Line {0} has an odd number of hex digits',
+    '第 {0} 行包含非十六进制字符': 'Line {0} contains non-hex characters',
+    '第 {0} 行字节数不匹配': 'Line {0} has the wrong number of bytes',
+    '第 {0} 行超出文件范围': 'Line {0} is past the end of the file',
     '… 仅显示前 {0}，文件共 {1}': '… showing the first {0} of {1}'
   },
   ja: {
@@ -540,8 +546,14 @@ window.__i18n = {
     '已取消退出': '終了をキャンセルしました',
     '二进制': 'バイナリ',
     '二进制文件，只读': 'バイナリファイル（閲覧専用）',
-    '二进制文件仅供查看，无法保存': 'バイナリファイルは閲覧専用のため保存できません',
     '二进制视图不支持替换': 'バイナリビューでは置換できません',
+    '二进制视图不支持正则查找': 'バイナリビューでは正規表現検索は使えません',
+    '剪贴板内容不是有效的十六进制数据': 'クリップボードの内容は有効な 16 進数データではありません',
+    '剪贴板十六进制位数为奇数': 'クリップボードの 16 進数の桁数が奇数です',
+    '第 {0} 行十六进制位数为奇数': '行 {0} の 16 進数の桁数が奇数です',
+    '第 {0} 行包含非十六进制字符': '行 {0} に 16 進数以外の文字が含まれています',
+    '第 {0} 行字节数不匹配': '行 {0} のバイト数が一致しません',
+    '第 {0} 行超出文件范围': '行 {0} はファイルの範囲外です',
     '… 仅显示前 {0}，文件共 {1}': '… 先頭 {0} のみ表示（全 {1}）'
   }
 };

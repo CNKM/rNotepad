@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -722,24 +722,26 @@ fn is_binary_bytes(bytes: &[u8]) -> bool {
 fn hex_dump(bytes: &[u8], limit: usize) -> (String, usize) {
     const H: &[u8; 16] = b"0123456789abcdef";
     let shown = bytes.len().min(limit);
-    let mut out = String::with_capacity(shown / 16 * 40 + 16);
+    let mut out: Vec<u8> = Vec::with_capacity(shown / 16 * 40 + 40);
     for (li, line) in bytes[..shown].chunks(16).enumerate() {
         if li > 0 {
-            out.push('\n');
+            out.push(b'\n');
         }
         for (gi, pair) in line.chunks(2).enumerate() {
             if gi > 0 {
-                out.push(' ');
+                out.push(b' ');
             }
-            out.push(H[(pair[0] >> 4) as usize] as char);
-            out.push(H[(pair[0] & 15) as usize] as char);
+            out.push(H[(pair[0] >> 4) as usize]);
+            out.push(H[(pair[0] & 15) as usize]);
             if pair.len() == 2 {
-                out.push(H[(pair[1] >> 4) as usize] as char);
-                out.push(H[(pair[1] & 15) as usize] as char);
+                out.push(H[(pair[1] >> 4) as usize]);
+                out.push(H[(pair[1] & 15) as usize]);
             }
         }
     }
-    (out, shown)
+    // Every byte pushed above is ASCII, so the buffer is valid UTF-8.
+    let s = String::from_utf8(out).unwrap_or_default();
+    (s, shown)
 }
 
 /// Sniffs a file without loading it: reads at most the first 8 KiB and returns
@@ -789,12 +791,19 @@ fn read_hex_lines(path: &Path, start_line: usize, count: usize) -> std::io::Resu
 /// Searches the displayed hex text of a binary file for a literal query, line by line
 /// (matches never span lines). Returns `(line, col, len)` triples, capped at
 /// `HEX_FIND_MAX_MATCHES`.
+///
+/// The hex dump is always lowercase, so only the needle needs lowercasing for a
+/// case-insensitive search. Lines are a fixed 40-byte stride (39 hex characters plus
+/// '\n') except the very last one, and a needle can never contain '\n', so matches are
+/// located in one pass over the chunk and mapped back with div/mod — no per-line
+/// allocation or splitting.
 fn find_hex_lines(
     path: &Path,
     query: &str,
     match_case: bool,
     whole_word: bool,
 ) -> std::io::Result<Vec<(usize, usize, usize)>> {
+    const LINE_STRIDE: usize = 40;
     let mut out: Vec<(usize, usize, usize)> = Vec::new();
     if query.is_empty() {
         return Ok(out);
@@ -804,6 +813,11 @@ fn find_hex_lines(
     } else {
         query.to_ascii_lowercase()
     };
+    let nb = needle.as_bytes();
+    // The hex text only holds [0-9a-f ] and newlines; anything else can never match.
+    if nb.len() > LINE_STRIDE - 1 || nb.iter().any(|&b| !(b.is_ascii_hexdigit() || b == b' ')) {
+        return Ok(out);
+    }
     let word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut f = fs::File::open(path)?;
     let chunk_bytes = 64 * 1024;
@@ -822,31 +836,23 @@ fn find_hex_lines(
             break;
         }
         let (hex, shown) = hex_dump(&buf[..got], usize::MAX);
-        for (li, line) in hex.split('\n').enumerate() {
-            let hay = if match_case {
-                Cow::Borrowed(line)
-            } else {
-                Cow::Owned(line.to_ascii_lowercase())
+        let hay = hex.as_bytes();
+        let mut from = 0usize;
+        while from + nb.len() <= hay.len() {
+            let Some(rel) = hex[from..].find(&needle) else {
+                break;
             };
-            let bytes = line.as_bytes();
-            let mut from = 0usize;
-            while from <= hay.len() {
-                let Some(pos) = hay[from..].find(&needle) else {
-                    break;
-                };
-                let col = from + pos;
-                let end = col + needle.len();
-                let ok = !whole_word
-                    || ((col == 0 || !word_byte(bytes[col - 1]))
-                        && (end >= bytes.len() || !word_byte(bytes[end])));
-                if ok {
-                    out.push((line_base + li, col, needle.len()));
-                    if out.len() >= HEX_FIND_MAX_MATCHES {
-                        return Ok(out);
-                    }
+            let pos = from + rel;
+            let ok = !whole_word
+                || ((pos == 0 || !word_byte(hay[pos - 1]))
+                    && (pos + nb.len() >= hay.len() || !word_byte(hay[pos + nb.len()])));
+            if ok {
+                out.push((line_base + pos / LINE_STRIDE, pos % LINE_STRIDE, nb.len()));
+                if out.len() >= HEX_FIND_MAX_MATCHES {
+                    return Ok(out);
                 }
-                from = col + 1;
             }
+            from = pos + 1;
         }
         line_base += shown.div_ceil(HEX_LINE_BYTES);
         if got < buf.len() {
@@ -854,6 +860,86 @@ fn find_hex_lines(
         }
     }
     Ok(out)
+}
+
+/// Parses hex text (as shown in the inline binary editor) back into bytes. Spaces, tabs
+/// and carriage returns are ignored; every line must hold an even number of hex digits.
+/// On failure the error is a code (`hex_odd:N` / `hex_badchar:N`, N = 1-based line) that
+/// the UI translates.
+fn parse_hex_text(text: &str) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
+    for (i, line) in text.split('\n').enumerate() {
+        let mut hi: Option<u8> = None;
+        for ch in line.chars() {
+            if ch == ' ' || ch == '\t' || ch == '\r' {
+                continue;
+            }
+            let v = match ch {
+                '0'..='9' => (ch as u8) - b'0',
+                'a'..='f' => (ch as u8) - b'a' + 10,
+                'A'..='F' => (ch as u8) - b'A' + 10,
+                _ => return Err(format!("hex_badchar:{}", i + 1)),
+            };
+            match hi {
+                None => hi = Some(v),
+                Some(h) => {
+                    out.push((h << 4) | v);
+                    hi = None;
+                }
+            }
+        }
+        if hi.is_some() {
+            return Err(format!("hex_odd:{}", i + 1));
+        }
+    }
+    Ok(out)
+}
+
+/// Writes the bytes described by hex text to `path` (used by the inline binary editor).
+fn write_hex_text(path: &Path, hex_text: &str) -> Result<(), String> {
+    let bytes = parse_hex_text(hex_text)?;
+    fs::write(path, &bytes).map_err(|e| format!("{}", e))
+}
+
+/// Applies same-size hex-line patches (`line index -> hex text`) to a binary file. Every
+/// patch must encode exactly the bytes that line already holds (16, or fewer for the last
+/// line), so the file size never changes. When `target` is given the source is copied
+/// there first (Save As). All patches are validated before anything is written.
+fn patch_hex_file(path: &Path, target: Option<&Path>, patches: &[(usize, String)]) -> Result<(), String> {
+    let size = fs::metadata(path).map_err(|e| format!("{}", e))?.len();
+    let mut writes: Vec<(u64, Vec<u8>)> = Vec::with_capacity(patches.len());
+    for (line, text) in patches {
+        let offset = (*line as u64).saturating_mul(HEX_LINE_BYTES as u64);
+        if offset >= size {
+            return Err(format!("hex_range:{}", line + 1));
+        }
+        let bytes = parse_hex_text(text)?;
+        let expect = (size - offset).min(HEX_LINE_BYTES as u64) as usize;
+        if bytes.len() != expect {
+            return Err(format!("hex_len:{}", line + 1));
+        }
+        writes.push((offset, bytes));
+    }
+    let dest: PathBuf = match target {
+        Some(t) => {
+            fs::copy(path, t).map_err(|e| format!("{}", e))?;
+            t.to_path_buf()
+        }
+        None => path.to_path_buf(),
+    };
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .open(&dest)
+        .map_err(|e| format!("{}", e))?;
+    for (offset, bytes) in writes {
+        f.seek(SeekFrom::Start(offset)).map_err(|e| format!("{}", e))?;
+        f.write_all(&bytes).map_err(|e| format!("{}", e))?;
+    }
+    f.flush().map_err(|e| format!("{}", e))?;
+    Ok(())
 }
 
 /// Builds the `readFile` reply: decoded text, inline hex for small binaries, or a
@@ -2420,6 +2506,96 @@ fn main() -> wry::Result<()> {
                     };
                     send_to_js(&ipc_slot, &msg);
                 }
+                "saveHex" => {
+                    // Inline binary editor: the whole hex text is converted back to bytes.
+                    let hex_text = payload.get("hexText").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let default_name = payload.get("defaultName").and_then(|x| x.as_str()).unwrap_or("untitled.bin").to_string();
+                    let mut path: Option<PathBuf> = payload
+                        .get("path")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
+                    if path.is_none() {
+                        let (f_text, f_all) = match lang_of(&payload) {
+                            "en" => ("Text files", "All files"),
+                            "ja" => ("テキストファイル", "すべてのファイル"),
+                            _ => ("文本文件", "所有文件"),
+                        };
+                        let (filters, selected, default_ext) = save_filters(&default_name, f_text, f_all);
+                        path = save_file_dialog(&filters, selected, &default_name, default_ext.as_deref());
+                    }
+                    if let Some(p) = path {
+                        match write_hex_text(&p, &hex_text) {
+                            Ok(_) => send_to_js(
+                                &ipc_slot,
+                                &json!({
+                                    "type": "saved",
+                                    "reqId": req_id,
+                                    "path": p.to_string_lossy(),
+                                    "mtime": mtime_ms(&p).unwrap_or(0)
+                                }),
+                            ),
+                            Err(e) => send_to_js(
+                                &ipc_slot,
+                                &json!({"type": "saveError", "reqId": req_id, "path": p.to_string_lossy(), "error": e}),
+                            ),
+                        }
+                    } else {
+                        send_to_js(&ipc_slot, &json!({"type": "saveCanceled", "reqId": req_id}));
+                    }
+                }
+                "saveHexEdits" => {
+                    // Paged hex viewer: same-size byte patches for edited lines.
+                    let src = payload.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let save_as = payload.get("saveAs").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let default_name = payload.get("defaultName").and_then(|x| x.as_str()).unwrap_or("untitled.bin").to_string();
+                    let patches: Vec<(usize, String)> = payload
+                        .get("patches")
+                        .and_then(|x| x.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|p| {
+                                    let a = p.as_array()?;
+                                    let line = a.first()?.as_u64()? as usize;
+                                    let text = a.get(1)?.as_str()?.to_string();
+                                    Some((line, text))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let src_path = PathBuf::from(&src);
+                    let target: Option<PathBuf> = if save_as {
+                        let (f_text, f_all) = match lang_of(&payload) {
+                            "en" => ("Text files", "All files"),
+                            "ja" => ("テキストファイル", "すべてのファイル"),
+                            _ => ("文本文件", "所有文件"),
+                        };
+                        let (filters, selected, default_ext) = save_filters(&default_name, f_text, f_all);
+                        save_file_dialog(&filters, selected, &default_name, default_ext.as_deref())
+                    } else {
+                        None
+                    };
+                    if save_as && target.is_none() {
+                        send_to_js(&ipc_slot, &json!({"type": "saveCanceled", "reqId": req_id}));
+                    } else {
+                        let dest = target.clone().unwrap_or_else(|| src_path.clone());
+                        match patch_hex_file(&src_path, target.as_deref(), &patches) {
+                            Ok(_) => send_to_js(
+                                &ipc_slot,
+                                &json!({
+                                    "type": "saved",
+                                    "reqId": req_id,
+                                    "path": dest.to_string_lossy(),
+                                    "mtime": mtime_ms(&dest).unwrap_or(0)
+                                }),
+                            ),
+                            Err(e) => send_to_js(
+                                &ipc_slot,
+                                &json!({"type": "saveError", "reqId": req_id, "path": dest.to_string_lossy(), "error": e}),
+                            ),
+                        }
+                    }
+                }
                 "save" | "saveAs" => {
                     let content = payload.get("content").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let encoding = payload.get("encoding").and_then(|x| x.as_str()).unwrap_or("utf-8").to_string();
@@ -2936,6 +3112,52 @@ mod tests {
         assert!(v3.get("binary").is_none());
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&bp);
+    }
+
+    #[test]
+    fn hex_text_parses_and_patches_binary_files() {
+        // Whitespace is ignored, upper and lower case digits are accepted.
+        assert_eq!(
+            super::parse_hex_text("4d5a 9000\n0102\t03\r\n\n  FE ").unwrap(),
+            vec![0x4d, 0x5a, 0x90, 0x00, 0x01, 0x02, 0x03, 0xfe]
+        );
+        assert_eq!(super::parse_hex_text("").unwrap(), Vec::<u8>::new());
+        assert_eq!(super::parse_hex_text("4d5").unwrap_err(), "hex_odd:1");
+        assert_eq!(super::parse_hex_text("4d5a\nzz").unwrap_err(), "hex_badchar:2");
+
+        let p = std::env::temp_dir().join(format!("rnotepad_hex_edit_{}.bin", std::process::id()));
+        let orig: Vec<u8> = (0u8..=39).collect();
+        std::fs::write(&p, &orig).unwrap();
+        // Inline save: full hex text round-trips to the same bytes, edits change them.
+        let (hex, _) = super::hex_dump(&orig, usize::MAX);
+        assert_eq!(super::parse_hex_text(&hex).unwrap(), orig);
+        super::write_hex_text(&p, "4d5a 0001 0203 0405 0607 0809 0a0b 0c0d\n0e").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), vec![0x4d, 0x5a, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e]);
+        // Paged patches: 40 bytes = 2 full lines + a 8-byte tail line.
+        std::fs::write(&p, &orig).unwrap();
+        let patches = vec![
+            (0usize, "ffff ffff ffff ffff ffff ffff ffff ffff".to_string()),
+            (2usize, "0102 0304 0506 0708".to_string()),
+        ];
+        super::patch_hex_file(&p, None, &patches).unwrap();
+        let after = std::fs::read(&p).unwrap();
+        assert_eq!(after.len(), orig.len());
+        assert_eq!(&after[0..16], &[0xffu8; 16]);
+        assert_eq!(&after[16..32], &orig[16..32]);
+        assert_eq!(&after[32..40], &[1u8, 2, 3, 4, 5, 6, 7, 8]);
+        // Save As copies the source and applies patches to the copy only.
+        let p2 = std::env::temp_dir().join(format!("rnotepad_hex_edit2_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&p2);
+        super::patch_hex_file(&p, Some(&p2), &[(1usize, "00".repeat(16))]).unwrap();
+        assert_eq!(std::fs::read(&p2).unwrap()[16..32], [0u8; 16]);
+        assert_eq!(std::fs::read(&p).unwrap()[16..32], orig[16..32]);
+        // Bad patches are rejected before anything is written.
+        assert!(super::patch_hex_file(&p, None, &[(2usize, "0102".to_string())]).is_err());
+        assert!(super::patch_hex_file(&p, None, &[(3usize, "00".to_string())]).is_err());
+        assert!(super::patch_hex_file(&p, None, &[(0usize, "00".to_string())]).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), after);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&p2);
     }
 
     #[test]
