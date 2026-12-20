@@ -786,6 +786,29 @@ fn fit_saved_geometry(x: i32, y: i32, w: u32, h: u32) -> Option<(i32, i32, u32, 
     fit_rect_to_work_area(x, y, w, h, wl, wt, wr, wb)
 }
 
+/// True when the window is in its normal state and its bounds should update the
+/// remembered normal geometry. Fullscreen uses the whole monitor, so it must never
+/// overwrite the pre-fullscreen rect; the first normal frame after leaving maximized
+/// is skipped because Windows may still report the maximized bounds there.
+fn should_track_normal_geometry(
+    maximized: bool,
+    fullscreen: bool,
+    minimized: bool,
+    was_maximized: bool,
+) -> bool {
+    !maximized && !fullscreen && !minimized && !was_maximized
+}
+
+fn current_normal_geometry(window: &Window) -> Option<(i32, i32, u32, u32)> {
+    let p = window.outer_position().ok()?;
+    let s = window.inner_size();
+    if valid_normal_geometry(p.x, p.y, s.width, s.height) {
+        Some((p.x, p.y, s.width, s.height))
+    } else {
+        None
+    }
+}
+
 /// Applies the explicitly recorded pre-maximize normal geometry, then makes sure the
 /// result fits the current monitor's work area (DPI/min-size clamping is reflected in
 /// the returned tuple).
@@ -4393,7 +4416,11 @@ fn main() -> wry::Result<()> {
                     );
                     send_to_js(
                         &ipc_slot,
-                        &json!({"type": "winState", "maximized": win_is_maximized(&ipc_window)}),
+                        &json!({
+                            "type": "winState",
+                            "maximized": win_is_maximized(&ipc_window),
+                            "fullscreen": ipc_window.fullscreen().is_some()
+                        }),
                     );
                     let pending: Vec<String> = ipc_pending.borrow_mut().drain(..).collect();
                     if !pending.is_empty() {
@@ -4809,15 +4836,43 @@ fn main() -> wry::Result<()> {
                 "toggleFullscreen" => {
                     let on = payload.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
                     if on {
-                        ipc_window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                    } else {
+                        if ipc_window.fullscreen().is_none() {
+                            // Remember the normal rect before entering fullscreen; when the
+                            // window is maximized, geom already holds the pre-maximize rect.
+                            if !win_is_maximized(&ipc_window) {
+                                if let Some(g) = current_normal_geometry(&ipc_window) {
+                                    *ipc_geom.borrow_mut() = g;
+                                }
+                            }
+                            ipc_window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                        }
+                    } else if ipc_window.fullscreen().is_some() {
                         ipc_window.set_fullscreen(None);
+                        // tao restores the pre-fullscreen placement; when that is a normal
+                        // window, re-apply the explicitly recorded rect so it can never keep
+                        // stale fullscreen bounds after exiting.
+                        if !win_is_maximized(&ipc_window) {
+                            let g = *ipc_geom.borrow();
+                            if let Some(fitted) = restore_normal_geometry(&ipc_window, g) {
+                                *ipc_geom.borrow_mut() = fitted;
+                            }
+                        }
                     }
                     let (ov, ot) = ipc_opacity.get();
                     apply_opacity(&ipc_window, ov, ot);
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({
+                            "type": "winState",
+                            "maximized": win_is_maximized(&ipc_window),
+                            "fullscreen": ipc_window.fullscreen().is_some()
+                        }),
+                    );
                 }
                 "windowDrag" => {
-                    let _ = ipc_window.drag_window();
+                    if ipc_window.fullscreen().is_none() {
+                        let _ = ipc_window.drag_window();
+                    }
                 }
                 "windowStartResize" => {
                     // The WebView2 child covers the whole frameless window, so native
@@ -4834,16 +4889,21 @@ fn main() -> wry::Result<()> {
                     minimize_window(&ipc_window);
                 }
                 "windowToggleMaximize" => {
+                    // Fullscreen is an overlay state: maximize/restore must leave it first,
+                    // otherwise the window would shrink while the fullscreen style stayed
+                    // active and a later F11 would restore the old maximized state. Leaving
+                    // fullscreen first restores the pre-fullscreen state (normal or maximized),
+                    // then the button toggles from there.
+                    if ipc_window.fullscreen().is_some() {
+                        ipc_window.set_fullscreen(None);
+                    }
                     // Win32 IsZoomed is reliable here; tao's is_maximized can lag behind transitions.
                     let max = !win_is_maximized(&ipc_window);
                     if max {
                         // Explicitly remember the normal geometry right before maximizing;
                         // restoring uses this exact rect instead of relying on tao/Windows.
-                        if let Ok(p) = ipc_window.outer_position() {
-                            let s = ipc_window.inner_size();
-                            if valid_normal_geometry(p.x, p.y, s.width, s.height) {
-                                *ipc_geom.borrow_mut() = (p.x, p.y, s.width, s.height);
-                            }
+                        if let Some(g) = current_normal_geometry(&ipc_window) {
+                            *ipc_geom.borrow_mut() = g;
                         }
                     }
                     ipc_window.set_maximized(max);
@@ -4860,12 +4920,24 @@ fn main() -> wry::Result<()> {
                     // tao's style rewrite re-adds the frame style; re-apply the blur accent.
                     let (ov2, ot2) = ipc_opacity.get();
                     apply_opacity(&ipc_window, ov2, ot2);
-                    send_to_js(&ipc_slot, &json!({"type": "winState", "maximized": max}));
+                    send_to_js(
+                        &ipc_slot,
+                        &json!({
+                            "type": "winState",
+                            "maximized": win_is_maximized(&ipc_window),
+                            "fullscreen": ipc_window.fullscreen().is_some()
+                        }),
+                    );
                 }
                 "winState" => {
                     send_to_js(
                         &ipc_slot,
-                        &json!({"type": "winState", "reqId": req_id, "maximized": win_is_maximized(&ipc_window)}),
+                        &json!({
+                            "type": "winState",
+                            "reqId": req_id,
+                            "maximized": win_is_maximized(&ipc_window),
+                            "fullscreen": ipc_window.fullscreen().is_some()
+                        }),
                     );
                 }
                 "setOpacity" => {
@@ -5076,17 +5148,17 @@ fn main() -> wry::Result<()> {
                     resize_state.set((maxed, full));
                     let (rv, rt) = resize_opacity.get();
                     apply_opacity(&resize_window, rv, rt);
-                    send_to_js(&resize_slot, &json!({"type": "winState", "maximized": maxed}));
+                    send_to_js(
+                        &resize_slot,
+                        &json!({"type": "winState", "maximized": maxed, "fullscreen": full}),
+                    );
                 }
                 // Skip the first normal frame after leaving maximized: Windows may still
                 // report the maximized bounds there, which must not overwrite the recorded
-                // pre-maximize geometry.
-                if !maxed && !resize_window.is_minimized() && !(was_maxed && !maxed) {
-                    if let Ok(p) = resize_window.outer_position() {
-                        let s = resize_window.inner_size();
-                        if valid_normal_geometry(p.x, p.y, s.width, s.height) {
-                            *resize_geom.borrow_mut() = (p.x, p.y, s.width, s.height);
-                        }
+                // pre-maximize geometry. Fullscreen bounds are never normal geometry.
+                if should_track_normal_geometry(maxed, full, resize_window.is_minimized(), was_maxed) {
+                    if let Some(g) = current_normal_geometry(&resize_window) {
+                        *resize_geom.borrow_mut() = g;
                     }
                 }
             }
@@ -5094,12 +5166,16 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::Moved(_),
                 ..
             } => {
-                if !resize_state.get().0 && !win_is_maximized(&resize_window) && !resize_window.is_minimized() {
-                    if let Ok(p) = resize_window.outer_position() {
-                        let s = resize_window.inner_size();
-                        if valid_normal_geometry(p.x, p.y, s.width, s.height) {
-                            *resize_geom.borrow_mut() = (p.x, p.y, s.width, s.height);
-                        }
+                let maxed = win_is_maximized(&resize_window);
+                let full = resize_window.fullscreen().is_some();
+                if should_track_normal_geometry(
+                    maxed,
+                    full,
+                    resize_window.is_minimized(),
+                    resize_state.get().0,
+                ) {
+                    if let Some(g) = current_normal_geometry(&resize_window) {
+                        *resize_geom.borrow_mut() = g;
                     }
                 }
             }
@@ -5113,6 +5189,7 @@ mod tests {
     use super::assoc;
     use super::fit_rect_to_work_area;
     use super::resize_direction_for;
+    use super::should_track_normal_geometry;
     use serde_json::json;
 
     #[test]
@@ -5122,6 +5199,15 @@ mod tests {
         }
         assert!(resize_direction_for("").is_none());
         assert!(resize_direction_for("center").is_none());
+    }
+
+    #[test]
+    fn normal_geometry_tracking_skips_fullscreen_and_maximized() {
+        assert!(should_track_normal_geometry(false, false, false, false));
+        assert!(!should_track_normal_geometry(false, true, false, false));
+        assert!(!should_track_normal_geometry(true, false, false, false));
+        assert!(!should_track_normal_geometry(false, false, true, false));
+        assert!(!should_track_normal_geometry(false, false, false, true));
     }
 
     #[test]

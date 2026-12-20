@@ -226,7 +226,7 @@ var FIND_MAX_MATCHES = 50000;
     }
     if (msg.type === 'init') onInit(msg.paths || []);
     else if (msg.type === 'files') openPaths(msg.paths || []);
-    else if (msg.type === 'winState') updateWinState(msg.maximized);
+    else if (msg.type === 'winState') updateWinState(msg.maximized, msg.fullscreen);
     else if (msg.type === 'update') onUpdateEvent(msg);
   };
 
@@ -273,9 +273,13 @@ var FIND_MAX_MATCHES = 50000;
   // ================= frameless window =================
   var ICON_MAX = '<svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" fill="none" stroke="currentColor"/></svg>';
   var ICON_RESTORE = '<svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.5" y="2.5" width="7" height="7" fill="none" stroke="currentColor"/><path d="M2.5 2.5V0.5h7v7h-2" fill="none" stroke="currentColor"/></svg>';
-  function updateWinState(maximized) {
+  function updateWinState(maximized, fullscreen) {
     state.maximized = !!maximized;
     document.body.classList.toggle('maximized', !!maximized);
+    if (typeof fullscreen === 'boolean') {
+      state.fullscreen = fullscreen;
+      document.body.classList.toggle('fullscreen', fullscreen);
+    }
     var btn = $('winMax');
     if (btn) { btn.title = maximized ? tr('向下还原') : tr('最大化'); btn.innerHTML = maximized ? ICON_RESTORE : ICON_MAX; }
   }
@@ -5563,7 +5567,7 @@ var FIND_MAX_MATCHES = 50000;
     return !!(t && t.closest && t.closest('button, .tab, input, select, textarea, a, #winControls'));
   }
   topbarEl.addEventListener('mousedown', function (ev) {
-    if (ev.button !== 0 || ev.detail > 1) return;
+    if (ev.button !== 0 || ev.detail > 1 || state.fullscreen) return;
     if (isTopbarControl(ev.target)) return;
     host({ cmd: 'windowDrag' });
   });

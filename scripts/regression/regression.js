@@ -92,6 +92,42 @@ async function closeActive(c) {
   `);
   await sleep(250);
 }
+async function winSnap(c) {
+  return ev(c, `
+    const b=document.getElementById('winMax');
+    const h=document.getElementById('resizeHandles');
+    return {
+      full: document.body.classList.contains('fullscreen'),
+      max: document.body.classList.contains('maximized'),
+      title: b ? b.title : null,
+      inner: [window.innerWidth, window.innerHeight],
+      outer: [window.screenX, window.screenY, window.outerWidth, window.outerHeight],
+      screen: [screen.width, screen.height, screen.availWidth, screen.availHeight],
+      handles: h ? getComputedStyle(h).display : null
+    };
+  `);
+}
+async function pressF11(c) {
+  const base = { key: 'F11', code: 'F11', windowsVirtualKeyCode: 122, nativeVirtualKeyCode: 122 };
+  await c.send('Input.dispatchKeyEvent', Object.assign({ type: 'rawKeyDown' }, base));
+  await c.send('Input.dispatchKeyEvent', Object.assign({ type: 'keyUp' }, base));
+  await sleep(120);
+}
+async function clickWinMax(c) {
+  const pt = await ev(c, `const el=document.getElementById('winMax'); const r=el.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+r.height/2};`);
+  await c.click(pt.x, pt.y);
+  await sleep(120);
+}
+function nearBox(a, b, tol) {
+  const t = tol === undefined ? 2 : tol;
+  for (let i = 0; i < 4; i++) {
+    if (Math.abs(a.outer[i] - b.outer[i]) > t) return false;
+  }
+  for (let i = 0; i < 2; i++) {
+    if (Math.abs(a.inner[i] - b.inner[i]) > t) return false;
+  }
+  return true;
+}
 function readStore() {
   try { return JSON.parse(fs.readFileSync(path.join(APPDATA, 'store.json'), 'utf8')); } catch (e) { return null; }
 }
@@ -412,6 +448,54 @@ async function step(name, fn) {
     const after = await ev(c, `return { count: document.querySelectorAll('.tab').length, len: document.getElementById('textEditor').value.length, active: (document.querySelector('.tab.active .tab-name')||{}).textContent };`);
     assert(after.count > beforeCount && after.len === large.length, 'draft restored into appended tab: ' + JSON.stringify(after));
     return { draftId: draftTab.draftId, beforeCount, after };
+  });
+
+  await step('window_fullscreen_maximize_restore', async () => {
+    const initial = await winSnap(c);
+    assert(!initial.full && !initial.max && initial.title === '最大化' && initial.handles !== 'none', 'initial window state: ' + JSON.stringify(initial));
+    // Normal -> fullscreen.
+    await pressF11(c);
+    await waitFor(c, `document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized') && Math.abs(window.innerWidth - screen.width) <= 2 && Math.abs(window.innerHeight - screen.height) <= 2`, 4000, 'entered fullscreen');
+    const full = await winSnap(c);
+    assert(full.handles === 'none' && full.title === '最大化', 'fullscreen state: ' + JSON.stringify(full));
+    // Fullscreen -> maximize button: leave fullscreen first, then maximize.
+    await clickWinMax(c);
+    await waitFor(c, `!document.body.classList.contains('fullscreen') && document.body.classList.contains('maximized') && Math.abs(window.innerWidth - screen.availWidth) <= 2 && Math.abs(window.innerHeight - screen.availHeight) <= 2`, 5000, 'fullscreen -> maximized');
+    const fullToMax = await winSnap(c);
+    assert(fullToMax.handles === 'none' && fullToMax.title === '向下还原', 'fullscreen -> max state: ' + JSON.stringify(fullToMax));
+    // Restore must return to the exact normal rect, not stay in fullscreen mode.
+    await clickWinMax(c);
+    await waitFor(c, `!document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 5000, 'restored after fullscreen -> max');
+    const restored1 = await winSnap(c);
+    assert(restored1.title === '最大化' && nearBox(restored1, initial), 'restore after fullscreen+max: ' + JSON.stringify(restored1) + ' initial ' + JSON.stringify(initial));
+    // Maximized -> fullscreen -> restore button: leave fullscreen and restore normal.
+    await clickWinMax(c);
+    await waitFor(c, `document.body.classList.contains('maximized') && !document.body.classList.contains('fullscreen')`, 4000, 'maximized baseline');
+    await pressF11(c);
+    await waitFor(c, `document.body.classList.contains('fullscreen') && document.body.classList.contains('maximized')`, 4000, 'fullscreen over maximized');
+    await clickWinMax(c);
+    await waitFor(c, `!document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 5000, 'restore from fullscreen over maximized');
+    const restored2 = await winSnap(c);
+    assert(restored2.title === '最大化' && nearBox(restored2, initial), 'restore from fullscreen over max: ' + JSON.stringify(restored2));
+    // Maximized -> fullscreen -> F11 exit stays maximized; restore then returns normal.
+    await clickWinMax(c);
+    await waitFor(c, `document.body.classList.contains('maximized')`, 4000, 'maximized again');
+    await pressF11(c);
+    await waitFor(c, `document.body.classList.contains('fullscreen') && document.body.classList.contains('maximized')`, 4000, 'fullscreen over max again');
+    await pressF11(c);
+    await waitFor(c, `!document.body.classList.contains('fullscreen') && document.body.classList.contains('maximized') && Math.abs(window.innerHeight - screen.availHeight) <= 2`, 4000, 'F11 exit back to maximized');
+    await clickWinMax(c);
+    await waitFor(c, `!document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized')`, 4000, 'restore after F11 exit');
+    const restored3 = await winSnap(c);
+    assert(nearBox(restored3, initial), 'restore after F11 exit: ' + JSON.stringify(restored3));
+    // Normal -> fullscreen -> F11 exit returns the normal rect.
+    await pressF11(c);
+    await waitFor(c, `document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized')`, 4000, 'fullscreen normal again');
+    await pressF11(c);
+    await waitFor(c, `!document.body.classList.contains('fullscreen') && !document.body.classList.contains('maximized') && getComputedStyle(document.getElementById('resizeHandles')).display !== 'none'`, 4000, 'F11 exit normal');
+    const restored4 = await winSnap(c);
+    assert(nearBox(restored4, initial), 'F11 exit normal rect: ' + JSON.stringify(restored4));
+    return { initial, full, fullToMax, restored1, restored2, restored3, restored4 };
   });
 
   out.ok = true;
