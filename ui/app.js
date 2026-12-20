@@ -135,6 +135,8 @@
   var scrollSyncLock = null;
   var activeHeadingRaf = 0;
   var pendingReqs = Object.create(null);
+  var updateState = { phase: 'idle', version: '', tag: '', url: '', size: 0, percent: 0, code: '', detail: '' };
+  var aboutUpdateEls = null;
 
   function loadSettings() {
     try {
@@ -218,6 +220,7 @@
     if (msg.type === 'init') onInit(msg.paths || []);
     else if (msg.type === 'files') openPaths(msg.paths || []);
     else if (msg.type === 'winState') updateWinState(msg.maximized);
+    else if (msg.type === 'update') onUpdateEvent(msg);
   };
 
   function showToast(text, level) {
@@ -4650,6 +4653,161 @@
     refresh();
   }
 
+  // ================= software update =================
+  function updateErrorMessage(msg) {
+    var code = msg && msg.code;
+    var text;
+    if (code === 'busy') text = tr('正在处理另一个更新任务');
+    else if (code === 'network') text = tr('无法连接更新服务器');
+    else if (code === 'http') text = tr('更新服务器返回错误');
+    else if (code === 'parse') text = tr('无法解析更新信息');
+    else if (code === 'no_asset') text = tr('未找到适用于当前系统的安装包');
+    else if (code === 'download') text = tr('下载更新失败');
+    else if (code === 'size') text = tr('下载文件大小不匹配');
+    else if (code === 'extract') text = tr('解压更新包失败');
+    else if (code === 'invalid_exe') text = tr('更新包中的程序无效');
+    else if (code === 'apply') text = tr('无法替换当前程序文件');
+    else if (code === 'no_update') text = tr('没有可安装的更新');
+    else text = tr('更新失败');
+    if (msg && msg.detail) text += ' (' + msg.detail + ')';
+    return text;
+  }
+
+  function isAboutUpdateVisible() {
+    return !!(aboutUpdateEls && aboutUpdateEls.btn && document.body.contains(aboutUpdateEls.btn));
+  }
+
+  function refreshAboutUpdate() {
+    if (!aboutUpdateEls) return;
+    var s = updateState;
+    var status = '';
+    var btnText = tr('检查更新');
+    var disabled = false;
+    var primary = false;
+    var showProgress = false;
+    var pct = 0;
+    if (s.phase === 'checking') {
+      status = tr('正在检查更新…'); btnText = tr('检查中…'); disabled = true;
+    } else if (s.phase === 'latest') {
+      status = tr('已是最新版本'); btnText = tr('重新检查');
+    } else if (s.phase === 'available') {
+      status = trf('发现新版本 {0}', 'v' + s.version); btnText = tr('下载更新'); primary = true;
+    } else if (s.phase === 'downloading') {
+      status = trf('正在下载更新… {0}%', Math.round(s.percent || 0));
+      btnText = tr('下载中…'); disabled = true; showProgress = true; pct = s.percent || 0;
+    } else if (s.phase === 'extracting') {
+      status = tr('正在解压更新…'); btnText = tr('正在更新…'); disabled = true; showProgress = true; pct = 100;
+    } else if (s.phase === 'ready') {
+      status = trf('新版本 {0} 已下载，重启后生效', 'v' + s.version);
+      btnText = tr('立即重启并更新'); primary = true;
+    } else if (s.phase === 'applying') {
+      status = tr('正在更新…'); btnText = tr('正在更新…'); disabled = true;
+    } else if (s.phase === 'error') {
+      status = updateErrorMessage(s); btnText = tr('重试');
+    } else {
+      status = tr('检查是否有新版本可用'); btnText = tr('检查更新');
+    }
+    aboutUpdateEls.status.textContent = status;
+    aboutUpdateEls.btn.textContent = btnText;
+    aboutUpdateEls.btn.disabled = disabled;
+    aboutUpdateEls.btn.classList.toggle('primary', primary);
+    aboutUpdateEls.prog.classList.toggle('hidden', !showProgress);
+    if (showProgress) {
+      aboutUpdateEls.bar.style.width = Math.max(0, Math.min(100, pct)) + '%';
+    }
+  }
+
+  function onUpdateEvent(msg) {
+    var st = msg && msg.state;
+    if (st === 'latest') {
+      updateState = { phase: 'latest', version: msg.version || window.__version || '', tag: '', url: '', size: 0, percent: 0, code: '', detail: '' };
+    } else if (st === 'available') {
+      updateState = { phase: 'available', version: msg.version || '', tag: msg.tag || '', url: msg.url || '', size: msg.size || 0, percent: 0, code: '', detail: '' };
+    } else if (st === 'downloading') {
+      if (updateState.phase !== 'downloading') {
+        updateState = { phase: 'downloading', version: updateState.version || '', tag: updateState.tag || '', url: updateState.url || '', size: updateState.size || 0, percent: 0, code: '', detail: '' };
+      }
+      updateState.percent = typeof msg.percent === 'number' ? msg.percent : 0;
+    } else if (st === 'extracting') {
+      updateState.phase = 'extracting';
+    } else if (st === 'ready') {
+      updateState = { phase: 'ready', version: msg.version || updateState.version || '', tag: msg.tag || updateState.tag || '', url: '', size: 0, percent: 100, code: '', detail: '' };
+      showToast(trf('新版本 {0} 已下载，可在“设置 → 关于”中重启更新', 'v' + updateState.version));
+    } else if (st === 'error') {
+      var wasApplying = updateState.phase === 'applying';
+      var prevVersion = updateState.version || '';
+      var prevTag = updateState.tag || '';
+      if (wasApplying) {
+        updateState = { phase: 'ready', version: prevVersion, tag: prevTag, url: '', size: 0, percent: 100, code: '', detail: '' };
+        showErrorDialog(tr('更新失败'), updateErrorMessage(msg));
+      } else {
+        updateState = {
+          phase: 'error', code: msg.code || '', detail: msg.detail || '',
+          version: prevVersion, tag: prevTag, url: updateState.url || '', size: updateState.size || 0, percent: 0
+        };
+        if (!isAboutUpdateVisible()) showToast(updateErrorMessage(msg), 'err');
+      }
+    }
+    refreshAboutUpdate();
+  }
+
+  function startUpdateCheck() {
+    updateState = { phase: 'checking', version: '', tag: '', url: '', size: 0, percent: 0, code: '', detail: '' };
+    refreshAboutUpdate();
+    host({ cmd: 'updateCheck' });
+  }
+
+  function startUpdateDownload(s) {
+    updateState = { phase: 'downloading', version: s.version, tag: s.tag, url: s.url, size: s.size, percent: 0, code: '', detail: '' };
+    refreshAboutUpdate();
+    host({ cmd: 'updateDownload', url: s.url, version: s.version, tag: s.tag, size: s.size });
+  }
+
+  function applyUpdateNow() {
+    updateState = { phase: 'applying', version: updateState.version || '', tag: updateState.tag || '', url: '', size: 0, percent: 100, code: '', detail: '' };
+    refreshAboutUpdate();
+    host({ cmd: 'updateApply', session: sessionSnapshot() });
+  }
+
+  function saveAllAndUpdate(tabs) {
+    var i = 0;
+    function next() {
+      if (i >= tabs.length) { applyUpdateNow(); return; }
+      var tab = tabs[i++];
+      if (tab._saving) { i--; setTimeout(next, 150); return; }
+      tab._afterSave = function () { next(); };
+      tab._afterSaveCancel = function () {
+        showToast(tr('已取消更新'));
+        updateState = { phase: 'ready', version: updateState.version || '', tag: updateState.tag || '', url: '', size: 0, percent: 100, code: '', detail: '' };
+        refreshAboutUpdate();
+      };
+      saveTab(tab);
+    }
+    next();
+  }
+
+  function beginUpdateInstall() {
+    var dirtyTabs = state.tabs.filter(function (t) { return t.dirty; });
+    if (!dirtyTabs.length) { applyUpdateNow(); return; }
+    showDialog({
+      title: tr('是否保存更改并更新？'), body: tr('有未保存的更改，更新前需要先保存。'),
+      buttons: [
+        { label: tr('全部保存并更新'), primary: true, onClick: function () { saveAllAndUpdate(dirtyTabs); } },
+        { label: tr('放弃并更新'), onClick: function () { applyUpdateNow(); } },
+        { label: tr('取消'), onClick: function () {} }
+      ]
+    });
+  }
+
+  function onAboutUpdateClick() {
+    var s = updateState;
+    if (s.phase === 'checking' || s.phase === 'downloading' || s.phase === 'extracting' || s.phase === 'applying') return;
+    if (s.phase === 'available') { startUpdateDownload(s); return; }
+    if (s.phase === 'ready') { beginUpdateInstall(); return; }
+    if (s.phase === 'error' && s.url) { startUpdateDownload(s); return; }
+    startUpdateCheck();
+  }
+
   function openSettings(startTab) {
     var modal = document.createElement('div');
     modal.className = 'modal settings';
@@ -4661,6 +4819,7 @@
 
     function renderBody() {
       body.innerHTML = '';
+      aboutUpdateEls = null;
       if (current === 'assoc') { renderAssocBody(body); return; }
       if (current === 'about') {
         var h = document.createElement('h2'); h.textContent = tr('关于 rNotepad'); body.appendChild(h);
@@ -4676,6 +4835,14 @@
               '<div class="about-title">rNotepad <span class="about-ver">v' + escapeHtml(window.__version || '0.0.0') + '</span></div>' +
               '<div class="about-sub">' + escapeHtml(tr('轻量文本与 Markdown 编辑器 · Rust + WebView2')) + '</div>' +
             '</div>' +
+          '</div>' +
+          '<div class="about-update">' +
+            '<div class="about-update-info">' +
+              '<div class="about-update-title">' + escapeHtml(tr('版本更新')) + '</div>' +
+              '<div class="about-update-status" id="aboutUpdateStatus"></div>' +
+              '<div class="about-progress hidden" id="aboutUpdateProgress"><div class="about-progress-bar" id="aboutUpdateBar"></div></div>' +
+            '</div>' +
+            '<button class="btn" id="aboutUpdateBtn"></button>' +
           '</div>' +
           '<div class="about-grid">' +
             '<div class="about-card">' +
@@ -4699,7 +4866,15 @@
             host({ cmd: 'openExternal', url: a.getAttribute('href') });
           });
         });
+        aboutUpdateEls = {
+          status: about.querySelector('#aboutUpdateStatus'),
+          btn: about.querySelector('#aboutUpdateBtn'),
+          prog: about.querySelector('#aboutUpdateProgress'),
+          bar: about.querySelector('#aboutUpdateBar')
+        };
+        aboutUpdateEls.btn.addEventListener('click', onAboutUpdateClick);
         body.appendChild(about);
+        refreshAboutUpdate();
         return;
       }
       var defs = settingsDefs(current);

@@ -881,6 +881,13 @@ body.maximized #app { border: none; }
 .about-title { font-size: calc(24px * var(--ui-scale)); font-weight: 700; letter-spacing: 0.2px; display: flex; align-items: center; gap: 10px; }
 .about-ver { font-size: calc(12px * var(--ui-scale)); font-weight: 600; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 1px 9px; line-height: 1.6; }
 .about-sub { color: var(--muted); font-size: calc(14px * var(--ui-scale)); margin-top: 5px; }
+.about-update { display: flex; align-items: center; gap: 14px; padding: 12px 14px; background: var(--overlay-topbar, var(--topbar)); border: 1px solid var(--border); border-radius: 8px; }
+.about-update-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.about-update-title { font-size: calc(12.5px * var(--ui-scale)); color: var(--muted); letter-spacing: 0.5px; }
+.about-update-status { font-size: calc(14.5px * var(--ui-scale)); color: var(--fg); word-break: break-word; }
+.about-update .btn { flex: 0 0 auto; min-width: 104px; }
+.about-progress { height: 4px; border-radius: 999px; background: var(--border); overflow: hidden; margin-top: 2px; }
+.about-progress-bar { height: 100%; width: 0; background: var(--accent); transition: width 0.12s linear; }
 .about-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .about-card { background: var(--overlay-topbar, var(--topbar)); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; min-width: 0; }
 .about-card-title { font-size: calc(12.5px * var(--ui-scale)); color: var(--muted); letter-spacing: 0.5px; margin-bottom: 4px; }
