@@ -236,7 +236,8 @@ body.maximized #app { border: none; }
 }
 .tab:hover { background: var(--tab-hover); }
 .tab.active {
-  background: var(--tab-active);
+  /* soft accent glow: fades in from the middle of the tab up to its top edge */
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 22%, transparent) 0%, transparent 58%), var(--tab-active);
   color: var(--fg);
   border-color: var(--border);
 }
@@ -264,6 +265,8 @@ body.maximized #app { border: none; }
   align-items: center;
   justify-content: center;
 }
+.tab-list { padding: 0 5px; }
+.tab-list svg { display: block; }
 #btnMenu {
   align-self: flex-end;
   height: 32px;

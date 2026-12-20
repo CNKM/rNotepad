@@ -36,6 +36,7 @@
   var welcomeEl = $('welcome');
   var tabsEl = $('tabs');
   var btnNewTab = $('btnNewTab');
+  var btnTabList = $('btnTabList');
   var btnMenu = $('btnMenu');
   var modeBadgeEl = $('modeBadge');
   var statusbarEl = $('statusbar');
@@ -301,6 +302,32 @@
       el.addEventListener('contextmenu', function (e) { e.preventDefault(); e.stopPropagation(); showTabContextMenu(tab, e.clientX, e.clientY); });
       tabsEl.appendChild(el);
     });
+    updateTabOverflow();
+  }
+
+  // The tab list dropdown only appears when the tabs no longer fit in the tab strip.
+  function updateTabOverflow() {
+    if (!btnTabList) return;
+    btnTabList.classList.toggle('hidden', tabsEl.scrollWidth <= tabsEl.clientWidth + 1);
+  }
+
+  // Per-keystroke path: only flip the dirty dot of the active tab instead of rebuilding
+  // the whole tab strip (renderTabs forces a layout through updateTabOverflow).
+  function updateActiveTabDirty() {
+    var idx = -1;
+    for (var i = 0; i < state.tabs.length; i++) if (state.tabs[i].id === state.activeId) { idx = i; break; }
+    var el = idx >= 0 ? tabsEl.children[idx] : null;
+    if (!el) return;
+    var d = el.querySelector('.tab-dirty');
+    if (d) d.classList.toggle('off', !state.tabs[idx].dirty);
+  }
+
+  // Keep the active tab visible when the strip is scrolled.
+  function scrollActiveTabIntoView() {
+    var idx = -1;
+    for (var i = 0; i < state.tabs.length; i++) if (state.tabs[i].id === state.activeId) { idx = i; break; }
+    var el = tabsEl.children[idx];
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   function storeActiveUiState() {
@@ -320,6 +347,7 @@
     state.activeId = id;
     renderTabs();
     applyTabToUi();
+    scrollActiveTabIntoView();
     scheduleSessionSave();
   }
 
@@ -331,6 +359,7 @@
       state.activeId = tab.id;
       renderTabs();
       applyTabToUi();
+      scrollActiveTabIntoView();
       textEditor.focus();
     } else renderTabs();
     scheduleSessionSave();
@@ -371,7 +400,8 @@
         if (tab.id === state.activeId) applyTabToUi(); else renderTabs();
         scheduleSessionSave();
       } else if (res.type === 'fileError') {
-        showErrorDialog(tr('文件打开错误'), trf('抱歉，文件 "{0}" 无法打开：{1}', tab.path, res.error));
+        // A tab restored from the last session whose file is gone is dropped quietly.
+        if (!tab.restored) showErrorDialog(tr('文件打开错误'), trf('抱歉，文件 "{0}" 无法打开：{1}', tab.path, res.error));
         state.tabs = state.tabs.filter(function (t) { return t.id !== tab.id; });
         if (state.activeId === tab.id) {
           state.activeId = null;
@@ -379,6 +409,8 @@
           if (next) { state.activeId = next.id; renderTabs(); applyTabToUi(); }
           else { renderTabs(); applyTabToUi(); }
         } else renderTabs();
+        if (!state.tabs.length && tab.restored) newUntitledTab(true);
+        scheduleSessionSave();
       }
     });
   }
@@ -476,7 +508,7 @@
     if (wasActive) {
       state.activeId = null;
       var next = state.tabs[Math.min(idx, state.tabs.length - 1)];
-      if (next) { state.activeId = next.id; renderTabs(); applyTabToUi(); }
+      if (next) { state.activeId = next.id; renderTabs(); applyTabToUi(); scrollActiveTabIntoView(); }
       else {
         renderTabs();
         applyTabToUi();
@@ -1005,7 +1037,7 @@
     tab.text = textEditor.value;
     if (HL) HL.invalidateFrom(Math.min(hlEditStart, textEditor.selectionStart));
     recomputeDirty(tab);
-    renderTabs();
+    updateActiveTabDirty();
     updateStatusBar();
     updateTitleSoon();
     scheduleGutterUpdate();
@@ -1231,7 +1263,7 @@
         tab.text = ta.value;
         if (HL) HL.invalidateFrom(Math.min(hlEditStart, ta.selectionStart));
         recomputeDirty(tab);
-        renderTabs();
+        updateActiveTabDirty();
         updateStatusBar();
         updateTitleSoon();
         scheduleSrc();
@@ -1499,7 +1531,7 @@
     if (HL) HL.invalidateFrom(Math.min(hlEditStart, sourceEditorEl.selectionStart));
     scheduleSourceHl();
     recomputeDirty(tab);
-    renderTabs();
+    updateActiveTabDirty();
     updateStatusBar();
     updateTitleSoon();
     clearTimeout(previewTimer);
@@ -1960,6 +1992,8 @@
     if (ctxMenuEl.classList.contains('hidden') && mainMenuEl.classList.contains('hidden') && (!subMenuEl || subMenuEl.classList.contains('hidden'))) return;
     var t = ev.target;
     if (t && t.closest && (t.closest('#ctxMenu') || t.closest('#mainMenu') || t.closest('#subMenu'))) return;
+    // The menu buttons toggle their own menu in the click handler.
+    if (t && t.closest && (t.closest('#btnMenu') || t.closest('#btnTabList'))) return;
     hideMenus();
   });
 
@@ -1992,6 +2026,24 @@
       { icon: ICON('x'), label: tr('退出'), action: function () { window.__confirmClose(); } }
     ];
     showMenu(mainMenuEl, items, x, y);
+  }
+
+  function revealTab(id) {
+    activateTab(id);
+    scrollActiveTabIntoView();
+  }
+
+  // Dropdown of all open tabs (shown when the tab strip overflows, next to the + button).
+  function showTabListMenu(x, y) {
+    var items = state.tabs.map(function (tab) {
+      return {
+        icon: tab.id === state.activeId ? ICON('check') : '',
+        label: tab.name + (tab.dirty ? ' •' : ''),
+        action: function () { revealTab(tab.id); }
+      };
+    });
+    if (!items.length) items = [{ label: tr('（空）'), disabled: true }];
+    showMenu(ctxMenuEl, items, x, y);
   }
 
   function showTabContextMenu(tab, x, y) {
@@ -2666,6 +2718,7 @@
         path: o.path, name: o.name, kind: o.kind, text: o.text, encoding: o.encoding, lineEnding: o.lineEnding,
         zoom: o.zoom || 1, loaded: o.text != null || !o.path
       });
+      tab.restored = true;
       state.tabs.push(tab);
       if (o.path && o.text == null) readFileForTab(tab);
     });
@@ -2673,13 +2726,17 @@
     state.activeId = state.tabs[idx].id;
     renderTabs();
     applyTabToUi();
+    scrollActiveTabIntoView();
     return true;
   }
 
   function onInit(paths) {
+    // "记忆打开的文件" applies to every window: when a file is clicked in Explorer (or
+    // passed on the command line) the tabs left open last time are restored first and
+    // the clicked file is added as the active tab next to them.
+    var restored = state.settings.rememberFiles && restoreSession();
     if (paths && paths.length) { openPaths(paths); return; }
-    if (state.settings.rememberFiles && restoreSession()) return;
-    newUntitledTab(true);
+    if (!restored) newUntitledTab(true);
   }
 
   // ================= app close =================
@@ -2798,7 +2855,19 @@
 
   // ================= toolbar / misc buttons =================
   btnNewTab.addEventListener('click', function () { newUntitledTab(true); });
+  btnTabList.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    var wasOpen = !ctxMenuEl.classList.contains('hidden');
+    hideMenus();
+    if (wasOpen) return; // second click on the ▼ button closes the list again
+    var r = btnTabList.getBoundingClientRect();
+    showTabListMenu(r.left, r.bottom + 4);
+  });
   btnMenu.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    var wasOpen = !mainMenuEl.classList.contains('hidden');
+    hideMenus();
+    if (wasOpen) return; // second click on the menu button closes the menu again
     var r = btnMenu.getBoundingClientRect();
     showMainMenu(r.left, r.bottom + 4);
   });
@@ -2843,6 +2912,7 @@
   window.addEventListener('resize', debounce(function () {
     var tab = activeTab();
     if (tab && tab.kind === 'text') scheduleGutterUpdate();
+    updateTabOverflow();
   }, 150));
 
   // ================= init =================

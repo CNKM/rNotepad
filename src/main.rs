@@ -12,7 +12,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tao::window::{Fullscreen, Window, WindowBuilder};
 #[cfg(windows)]
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
@@ -334,8 +334,30 @@ fn persist_store(map: &serde_json::Map<String, Value>) {
         let _ = fs::create_dir_all(dir);
     }
     if let Ok(s) = serde_json::to_string(map) {
-        let _ = fs::write(path, s);
+        // Write a temp file and swap it in, so another window reading the store never
+        // sees a half-written file. The temp name is per process: two windows saving at
+        // the same time must not overwrite each other's temp file before the rename.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if fs::write(&tmp, s).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
     }
+}
+
+/// Applies one change to the store and keeps the in-memory copy in sync. Another window
+/// may have written keys since this one started, so the file on disk is re-read first
+/// instead of persisting the (possibly stale) in-memory map.
+fn store_update<F: FnOnce(&mut serde_json::Map<String, Value>)>(
+    mem: &Rc<RefCell<serde_json::Map<String, Value>>>,
+    change: F,
+) {
+    let mut map = mem.borrow_mut();
+    let mut fresh = load_store();
+    change(&mut fresh);
+    persist_store(&fresh);
+    *map = fresh;
 }
 
 const WIN_STATE_KEY: &str = "rnotepad.window.v1";
@@ -493,7 +515,7 @@ fn preview_protocol_response(roots: &PreviewRoots, uri_path: &str) -> wry::http:
 }
 
 /// True when at least a usable corner of the rect is on some monitor.
-fn geometry_on_screen(event_loop: &EventLoop<()>, x: i32, y: i32, w: u32, h: u32) -> bool {
+fn geometry_on_screen(event_loop: &EventLoop<UserEvent>, x: i32, y: i32, w: u32, h: u32) -> bool {
     for m in event_loop.available_monitors() {
         let mp = m.position();
         let ms = m.size();
@@ -516,9 +538,9 @@ fn save_window_state(
         return;
     }
     let val = json!({"x": g.0, "y": g.1, "w": g.2, "h": g.3, "max": win_is_maximized(window)});
-    let mut map = store.borrow_mut();
-    map.insert(WIN_STATE_KEY.to_string(), Value::String(val.to_string()));
-    persist_store(&map);
+    store_update(store, |map| {
+        map.insert(WIN_STATE_KEY.to_string(), Value::String(val.to_string()));
+    });
 }
 
 fn mime_for(path: &Path) -> &'static str {
@@ -978,7 +1000,12 @@ mod assoc {
         let dir = icons_dir()?;
         let _ = std::fs::create_dir_all(&dir);
         for (key, bytes) in EXT_ICON_BYTES {
-            let _ = std::fs::write(dir.join(format!("ext_{key}.ico")), bytes);
+            let path = dir.join(format!("ext_{key}.ico"));
+            // Skip the write when the file on disk already has the same bytes (startup I/O).
+            let same = std::fs::read(&path).map(|cur| cur == bytes).unwrap_or(false);
+            if !same {
+                let _ = std::fs::write(&path, bytes);
+            }
         }
         // Remove icons written by older builds (category icons + the first .txt draft).
         for legacy in ["file_doc.ico", "file_md.ico", "file_code.ico", "file_data.ico", "file_txt.ico"] {
@@ -1593,8 +1620,160 @@ fn assoc_launch_elevated(_all: &[String], _on: &[String], _lang: &str) -> bool {
     false
 }
 
+/// Event sent from the single-instance pipe thread to the UI thread.
+#[derive(Debug)]
+enum UserEvent {
+    OpenPaths(Vec<String>),
+}
+
+#[cfg(windows)]
+mod single_instance {
+    use super::UserEvent;
+    use tao::event_loop::EventLoopProxy;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    };
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    /// `\\.\pipe\rNotepad-<user>`: one pipe per logged-in user.
+    fn pipe_name() -> Vec<u16> {
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
+        format!("\\\\.\\pipe\\rNotepad-{}", user)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Hands `paths` to the instance that is already running.
+    /// Returns true when another instance took them (the caller should exit).
+    pub fn try_hand_off(paths: &[String]) -> bool {
+        let name = pipe_name();
+        for attempt in 0..15 {
+            let res = unsafe {
+                CreateFileW(
+                    PCWSTR(name.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            };
+            match res {
+                Ok(h) => {
+                    let mut buf =
+                        serde_json::to_vec(&serde_json::json!({ "paths": paths })).unwrap_or_default();
+                    buf.push(b'\n');
+                    let mut written = 0u32;
+                    unsafe {
+                        let _ = WriteFile(h, Some(&buf), Some(&mut written), None);
+                        let _ = CloseHandle(h);
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    // 0x80070002 = ERROR_FILE_NOT_FOUND: no other instance is listening.
+                    if attempt == 0 && e.code().0 as u32 == 0x8007_0002 {
+                        return false;
+                    }
+                    // Busy (another client is being served) or still starting up: wait a bit.
+                    unsafe {
+                        let _ = WaitNamedPipeW(PCWSTR(name.as_ptr()), 300);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        false
+    }
+
+    /// Creates the pipe and starts the thread that forwards incoming file lists to the UI.
+    /// Returns false when another instance already owns the pipe.
+    pub fn start_server(proxy: EventLoopProxy<UserEvent>) -> bool {
+        let name = pipe_name();
+        let h = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                0,
+                4096,
+                0,
+                None,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        // HANDLE is not Send; pass the raw value and rebuild it inside the thread.
+        let raw_handle = h.0 as usize;
+        std::thread::spawn(move || {
+            let h = windows::Win32::Foundation::HANDLE(raw_handle as *mut core::ffi::c_void);
+            loop {
+            let connected = unsafe { ConnectNamedPipe(h, None).is_ok() }
+                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if !connected {
+                break;
+            }
+            let mut data: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let mut n = 0u32;
+                match unsafe { ReadFile(h, Some(&mut buf), Some(&mut n), None) } {
+                    Ok(_) if n > 0 => {
+                        data.extend_from_slice(&buf[..n as usize]);
+                        if data.len() > (1 << 20) {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            unsafe {
+                let _ = DisconnectNamedPipe(h);
+            }
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) {
+                if let Some(arr) = v.get("paths").and_then(|p| p.as_array()) {
+                    let paths: Vec<String> =
+                        arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                    let _ = proxy.send_event(UserEvent::OpenPaths(paths));
+                }
+            }
+            }
+        });
+        true
+    }
+}
+
+#[cfg(not(windows))]
+mod single_instance {
+    use super::UserEvent;
+    use tao::event_loop::EventLoopProxy;
+
+    pub fn try_hand_off(_paths: &[String]) -> bool {
+        false
+    }
+    pub fn start_server(_proxy: EventLoopProxy<UserEvent>) -> bool {
+        true
+    }
+}
+
 fn main() -> wry::Result<()> {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os: a file name with an unpaired surrogate must not panic the process.
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let first = raw_args.first().map(|s| s.as_str());
     if first == Some("--assoc-apply") || first == Some("--assoc-user") {
         // Helper modes: write HKLM (elevated) or HKCU associations and exit without a window.
@@ -1612,13 +1791,27 @@ fn main() -> wry::Result<()> {
         }
         return Ok(());
     }
-    assoc_ensure_icons();
-    let initial_paths: Vec<String> = std::env::args()
-        .skip(1)
+    let force_new_window = raw_args.iter().any(|a| a == "--new-window");
+    let initial_paths: Vec<String> = raw_args
+        .iter()
         .filter(|a| !a.starts_with('-'))
+        .cloned()
         .collect();
 
-    let event_loop = EventLoop::new();
+    // Single instance: when rNotepad is already running, this process hands its files over
+    // to that window and exits (so the taskbar always shows one rNotepad window).
+    if !force_new_window && single_instance::try_hand_off(&initial_paths) {
+        return Ok(());
+    }
+    assoc_ensure_icons();
+
+    let event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
+    if !force_new_window && !single_instance::start_server(event_loop.create_proxy()) {
+        // Another instance created the pipe first: hand the files over and exit.
+        if single_instance::try_hand_off(&initial_paths) {
+            return Ok(());
+        }
+    }
     let store: Rc<RefCell<serde_json::Map<String, Value>>> = Rc::new(RefCell::new(load_store()));
     let saved_win = load_window_state(&store.borrow());
     let start_mode = start_position(&store.borrow());
@@ -1630,7 +1823,7 @@ fn main() -> wry::Result<()> {
         .with_transparent(true);
     let mut restored_normal: Option<(i32, i32, u32, u32)> = None;
     let (dw, dh) = (1280.0f64, 820.0f64);
-    let centered = |el: &EventLoop<()>| -> Option<LogicalPosition<f64>> {
+    let centered = |el: &EventLoop<UserEvent>| -> Option<LogicalPosition<f64>> {
         let m = el.primary_monitor()?;
         let ms = m.size();
         let sf = m.scale_factor();
@@ -1704,6 +1897,9 @@ fn main() -> wry::Result<()> {
     let ipc_geom = geom.clone();
     let ipc_preview_roots: PreviewRoots = Arc::new(Mutex::new(Vec::new()));
     let proto_preview_roots = ipc_preview_roots.clone();
+    // Files handed over by later launches before the page was ready to receive them.
+    let pending_open: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let ipc_pending = pending_open.clone();
 
     let mut web_context = WebContext::new(Some(webview_data_dir()));
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -1731,6 +1927,10 @@ fn main() -> wry::Result<()> {
                         &ipc_slot,
                         &json!({"type": "winState", "maximized": ipc_window.is_maximized()}),
                     );
+                    let pending: Vec<String> = ipc_pending.borrow_mut().drain(..).collect();
+                    if !pending.is_empty() {
+                        send_to_js(&ipc_slot, &json!({"type": "files", "paths": pending}));
+                    }
                 }
                 "open" => {
                     let (f_supported, f_all) = match lang_of(&payload) {
@@ -1908,7 +2108,8 @@ fn main() -> wry::Result<()> {
                 }
                 "newWindow" => {
                     if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).spawn();
+                        // --new-window skips the single-instance hand-off on purpose.
+                        let _ = std::process::Command::new(exe).arg("--new-window").spawn();
                     }
                 }
                 "toggleFullscreen" => {
@@ -1956,17 +2157,17 @@ fn main() -> wry::Result<()> {
                     let key = payload.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let value = payload.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     if !key.is_empty() {
-                        let mut map = ipc_store.borrow_mut();
-                        map.insert(key, Value::String(value));
-                        persist_store(&map);
+                        store_update(&ipc_store, |map| {
+                            map.insert(key, Value::String(value));
+                        });
                     }
                 }
                 "storeRemove" => {
-                    let key = payload.get("key").and_then(|x| x.as_str()).unwrap_or("");
+                    let key = payload.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     if !key.is_empty() {
-                        let mut map = ipc_store.borrow_mut();
-                        map.remove(key);
-                        persist_store(&map);
+                        store_update(&ipc_store, |map| {
+                            map.remove(&key);
+                        });
                     }
                 }
                 "assocList" => {
@@ -2056,9 +2257,27 @@ fn main() -> wry::Result<()> {
     let resize_opacity = opacity_state.clone();
     let resize_geom = geom.clone();
     let geom_store = store.clone();
+    let ev_ready = js_ready.clone();
+    let ev_pending = pending_open.clone();
+    // (maximized, fullscreen) as last reported to the page. Only a state change needs the
+    // accent re-applied and a winState message, not every step while dragging an edge.
+    let resize_state = Cell::new((win_is_maximized(&window), window.fullscreen().is_some()));
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::UserEvent(UserEvent::OpenPaths(paths)) => {
+                // Files handed over by a later launch: bring this window to the front and
+                // open them as tabs here instead of starting a second window.
+                if resize_window.is_minimized() {
+                    resize_window.set_minimized(false);
+                }
+                resize_window.set_focus();
+                if ev_ready.get() {
+                    send_to_js(&resize_slot, &json!({"type": "files", "paths": paths}));
+                } else {
+                    ev_pending.borrow_mut().extend(paths);
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -2079,13 +2298,15 @@ fn main() -> wry::Result<()> {
             } => {
                 // tao rewrites the window style on maximize/restore/fullscreen changes,
                 // which re-adds frame bits — re-apply the accent as well.
-                let (rv, rt) = resize_opacity.get();
-                apply_opacity(&resize_window, rv, rt);
-                send_to_js(
-                    &resize_slot,
-                    &json!({"type": "winState", "maximized": resize_window.is_maximized()}),
-                );
-                if !win_is_maximized(&resize_window) && !resize_window.is_minimized() {
+                let maxed = win_is_maximized(&resize_window);
+                let full = resize_window.fullscreen().is_some();
+                if resize_state.get() != (maxed, full) {
+                    resize_state.set((maxed, full));
+                    let (rv, rt) = resize_opacity.get();
+                    apply_opacity(&resize_window, rv, rt);
+                    send_to_js(&resize_slot, &json!({"type": "winState", "maximized": maxed}));
+                }
+                if !maxed && !resize_window.is_minimized() {
                     if let Ok(p) = resize_window.outer_position() {
                         let s = resize_window.inner_size();
                         if s.width >= 200 && s.height >= 150 {
