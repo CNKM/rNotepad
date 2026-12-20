@@ -515,18 +515,147 @@ fn preview_protocol_response(roots: &PreviewRoots, uri_path: &str) -> wry::http:
     }
 }
 
-/// True when at least a usable corner of the rect is on some monitor.
-fn geometry_on_screen(event_loop: &EventLoop<UserEvent>, x: i32, y: i32, w: u32, h: u32) -> bool {
-    for m in event_loop.available_monitors() {
-        let mp = m.position();
-        let ms = m.size();
-        let ix = (x + w as i32).min(mp.x + ms.width as i32) - x.max(mp.x);
-        let iy = (y + h as i32).min(mp.y + ms.height as i32) - y.max(mp.y);
-        if ix >= 120 && iy >= 80 {
-            return true;
-        }
+/// Work area and monitor rect (physical px) of the monitor nearest to the given rect.
+/// Returns (monitor_l, monitor_t, monitor_r, monitor_b, work_l, work_t, work_r, work_b).
+#[cfg(windows)]
+fn monitor_work_area(x: i32, y: i32, w: u32, h: u32) -> Option<(i32, i32, i32, i32, i32, i32, i32, i32)> {
+    #[repr(C)]
+    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
     }
-    false
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MonitorFromRect(lprc: *const Rect, flags: u32) -> *mut core::ffi::c_void;
+        fn GetMonitorInfoW(hmonitor: *mut core::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
+    }
+    let rc = Rect {
+        left: x,
+        top: y,
+        right: x.saturating_add(w as i32),
+        bottom: y.saturating_add(h as i32),
+    };
+    unsafe {
+        // MONITOR_DEFAULTTONEAREST = 2
+        let hm = MonitorFromRect(&rc, 2);
+        if hm.is_null() {
+            return None;
+        }
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(hm, &mut mi) == 0 {
+            return None;
+        }
+        Some((
+            mi.rc_monitor.left, mi.rc_monitor.top, mi.rc_monitor.right, mi.rc_monitor.bottom,
+            mi.rc_work.left, mi.rc_work.top, mi.rc_work.right, mi.rc_work.bottom,
+        ))
+    }
+}
+#[cfg(not(windows))]
+fn monitor_work_area(_x: i32, _y: i32, _w: u32, _h: u32) -> Option<(i32, i32, i32, i32, i32, i32, i32, i32)> {
+    None
+}
+
+/// True when the rect is visibly on a monitor and its size fits that monitor's work area.
+/// Used to reject transient maximized bounds and geometry saved on a larger display.
+fn valid_normal_geometry(x: i32, y: i32, w: u32, h: u32) -> bool {
+    if w < 200 || h < 150 {
+        return false;
+    }
+    let Some((ml, mt, mr, mb, wl, wt, wr, wb)) = monitor_work_area(x, y, w, h) else {
+        return false;
+    };
+    let ix = (x + w as i32).min(mr) - x.max(ml);
+    let iy = (y + h as i32).min(mb) - y.max(mt);
+    if ix < 120 || iy < 80 {
+        return false;
+    }
+    let ww = (wr - wl).max(0) as u32;
+    let wh = (wb - wt).max(0) as u32;
+    w <= ww && h <= wh
+}
+
+/// Fits a saved normal window rect onto its current monitor's work area.
+/// Returns None when the saved size is larger than the current screen (for example
+/// after switching from a 4K monitor to a smaller one), so startup falls back to the
+/// default centered size instead of restoring an oversized, un-resizable window.
+fn fit_rect_to_work_area(
+    x: i32, y: i32, w: u32, h: u32,
+    wl: i32, wt: i32, wr: i32, wb: i32,
+) -> Option<(i32, i32, u32, u32)> {
+    let ww = (wr - wl).max(0) as u32;
+    let wh = (wb - wt).max(0) as u32;
+    if w > ww || h > wh {
+        return None;
+    }
+    let nx = x.clamp(wl, (wr - w as i32).max(wl));
+    let ny = y.clamp(wt, (wb - h as i32).max(wt));
+    Some((nx, ny, w, h))
+}
+
+fn fit_saved_geometry(x: i32, y: i32, w: u32, h: u32) -> Option<(i32, i32, u32, u32)> {
+    if w < 200 || h < 150 {
+        return None;
+    }
+    let (ml, mt, mr, mb, wl, wt, wr, wb) = monitor_work_area(x, y, w, h)?;
+    let ix = (x + w as i32).min(mr) - x.max(ml);
+    let iy = (y + h as i32).min(mb) - y.max(mt);
+    if ix < 120 || iy < 80 {
+        return None;
+    }
+    fit_rect_to_work_area(x, y, w, h, wl, wt, wr, wb)
+}
+
+/// Applies the explicitly recorded pre-maximize normal geometry, then makes sure the
+/// result fits the current monitor's work area (DPI/min-size clamping is reflected in
+/// the returned tuple).
+fn restore_normal_geometry(window: &Window, g: (i32, i32, u32, u32)) -> Option<(i32, i32, u32, u32)> {
+    let (x, y, w, h) = g;
+    if w >= 200 && h >= 150 && valid_normal_geometry(x, y, w, h) {
+        window.set_inner_size(PhysicalSize::new(w, h));
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+    ensure_normal_window_fits(window)
+}
+
+/// Keeps a restored normal window on-screen and within the current monitor's work
+/// area. If it is larger than the work area, resets it to a comfortable centered size.
+fn ensure_normal_window_fits(window: &Window) -> Option<(i32, i32, u32, u32)> {
+    let p = window.outer_position().ok()?;
+    let s = window.inner_size();
+    if s.width < 200 || s.height < 150 {
+        return None;
+    }
+    let (_ml, _mt, _mr, _mb, wl, wt, wr, wb) = monitor_work_area(p.x, p.y, s.width, s.height)?;
+    let ww = (wr - wl).max(1) as u32;
+    let wh = (wb - wt).max(1) as u32;
+    if s.width <= ww && s.height <= wh {
+        let nx = p.x.clamp(wl, (wr - s.width as i32).max(wl));
+        let ny = p.y.clamp(wt, (wb - s.height as i32).max(wt));
+        if nx != p.x || ny != p.y {
+            window.set_outer_position(PhysicalPosition::new(nx, ny));
+        }
+        return Some((nx, ny, s.width, s.height));
+    }
+    let sf = window.scale_factor();
+    let max_w = (ww as i32 - 80).max(320);
+    let max_h = (wh as i32 - 80).max(240);
+    let tw = (((1280.0 * sf).round() as i32).min(max_w).max(720.min(ww as i32))).min(ww as i32) as u32;
+    let th = (((820.0 * sf).round() as i32).min(max_h).max(480.min(wh as i32))).min(wh as i32) as u32;
+    let nx = wl + (ww as i32 - tw as i32) / 2;
+    let ny = wt + (wh as i32 - th as i32) / 2;
+    window.set_inner_size(PhysicalSize::new(tw, th));
+    window.set_outer_position(PhysicalPosition::new(nx, ny));
+    Some((nx, ny, tw, th))
 }
 
 fn window_state_json(
@@ -3912,10 +4041,13 @@ fn main() -> wry::Result<()> {
                 wb = wb.with_position(p);
             }
         }
-        _ => match saved_win {
-            Some((x, y, w, h, max))
-                if w >= 720 && h >= 480 && geometry_on_screen(&event_loop, x, y, w, h) =>
-            {
+        _ => match saved_win.and_then(|(x, y, w, h, max)| {
+            if w < 720 || h < 480 {
+                return None;
+            }
+            fit_saved_geometry(x, y, w, h).map(|(fx, fy, fw, fh)| (fx, fy, fw, fh, max))
+        }) {
+            Some((x, y, w, h, max)) => {
                 wb = wb
                     .with_inner_size(PhysicalSize::new(w, h))
                     .with_position(PhysicalPosition::new(x, y))
@@ -3923,7 +4055,8 @@ fn main() -> wry::Result<()> {
                 restored_normal = Some((x, y, w, h));
             }
             _ => {
-                // First launch (or the saved spot is gone): default size, centered on the primary screen.
+                // First launch, or the saved size/position no longer fits this screen:
+                // default size, centered on the primary screen.
                 wb = wb.with_inner_size(LogicalSize::new(dw, dh));
                 if let Some(p) = centered(&event_loop) {
                     wb = wb.with_position(p);
@@ -4376,7 +4509,27 @@ fn main() -> wry::Result<()> {
                 "windowToggleMaximize" => {
                     // Win32 IsZoomed is reliable here; tao's is_maximized can lag behind transitions.
                     let max = !win_is_maximized(&ipc_window);
+                    if max {
+                        // Explicitly remember the normal geometry right before maximizing;
+                        // restoring uses this exact rect instead of relying on tao/Windows.
+                        if let Ok(p) = ipc_window.outer_position() {
+                            let s = ipc_window.inner_size();
+                            if valid_normal_geometry(p.x, p.y, s.width, s.height) {
+                                *ipc_geom.borrow_mut() = (p.x, p.y, s.width, s.height);
+                            }
+                        }
+                    }
                     ipc_window.set_maximized(max);
+                    if !max {
+                        // Restore to the recorded pre-maximize rect, then clamp/fit it in
+                        // case the display or DPI changed since it was recorded. This also
+                        // prevents an oversized restored window from pushing its resize
+                        // borders off-screen.
+                        let g = *ipc_geom.borrow();
+                        if let Some(fitted) = restore_normal_geometry(&ipc_window, g) {
+                            *ipc_geom.borrow_mut() = fitted;
+                        }
+                    }
                     // tao's style rewrite re-adds the frame style; re-apply the blur accent.
                     let (ov2, ot2) = ipc_opacity.get();
                     apply_opacity(&ipc_window, ov2, ot2);
@@ -4591,16 +4744,20 @@ fn main() -> wry::Result<()> {
                 // which re-adds frame bits — re-apply the accent as well.
                 let maxed = win_is_maximized(&resize_window);
                 let full = resize_window.fullscreen().is_some();
+                let was_maxed = resize_state.get().0;
                 if resize_state.get() != (maxed, full) {
                     resize_state.set((maxed, full));
                     let (rv, rt) = resize_opacity.get();
                     apply_opacity(&resize_window, rv, rt);
                     send_to_js(&resize_slot, &json!({"type": "winState", "maximized": maxed}));
                 }
-                if !maxed && !resize_window.is_minimized() {
+                // Skip the first normal frame after leaving maximized: Windows may still
+                // report the maximized bounds there, which must not overwrite the recorded
+                // pre-maximize geometry.
+                if !maxed && !resize_window.is_minimized() && !(was_maxed && !maxed) {
                     if let Ok(p) = resize_window.outer_position() {
                         let s = resize_window.inner_size();
-                        if s.width >= 200 && s.height >= 150 {
+                        if valid_normal_geometry(p.x, p.y, s.width, s.height) {
                             *resize_geom.borrow_mut() = (p.x, p.y, s.width, s.height);
                         }
                     }
@@ -4610,10 +4767,10 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::Moved(_),
                 ..
             } => {
-                if !win_is_maximized(&resize_window) && !resize_window.is_minimized() {
+                if !resize_state.get().0 && !win_is_maximized(&resize_window) && !resize_window.is_minimized() {
                     if let Ok(p) = resize_window.outer_position() {
                         let s = resize_window.inner_size();
-                        if s.width >= 200 && s.height >= 150 {
+                        if valid_normal_geometry(p.x, p.y, s.width, s.height) {
                             *resize_geom.borrow_mut() = (p.x, p.y, s.width, s.height);
                         }
                     }
@@ -4627,7 +4784,18 @@ fn main() -> wry::Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::assoc;
+    use super::fit_rect_to_work_area;
     use serde_json::json;
+
+    #[test]
+    fn saved_geometry_fits_current_work_area() {
+        // 3840x2160 saved on a 4K screen no longer fits a 3840x2090 work area (taskbar).
+        assert_eq!(fit_rect_to_work_area(-289, 74, 3840, 2160, 0, 0, 3840, 2090), None);
+        assert_eq!(fit_rect_to_work_area(100, 100, 1750, 1225, 0, 0, 3840, 2090), Some((100, 100, 1750, 1225)));
+        // Off-screen positions are pulled fully inside the work area.
+        assert_eq!(fit_rect_to_work_area(-500, -300, 1750, 1225, 0, 0, 3840, 2090), Some((0, 0, 1750, 1225)));
+        assert_eq!(fit_rect_to_work_area(3000, 1800, 1750, 1225, 0, 0, 3840, 2090), Some((2090, 865, 1750, 1225)));
+    }
 
     // Keep in sync with ASSOC_EXTS in ui/app.js.
     const UI_EXTS: [&str; 28] = [
