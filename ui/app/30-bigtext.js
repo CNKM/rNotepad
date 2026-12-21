@@ -442,18 +442,65 @@
     return Math.max(20, w);
   }
 
-  function measureWrappedLines(lines) {
+  // Upper bound of a single glyph's advance width for the editor font, used to skip lines
+  // that cannot wrap without touching the DOM. `wide` covers CJK / emoji glyphs.
+  var charWidthCache = { key: '', ascii: 8, wide: 16 };
+  function editorCharWidths() {
+    var cs = getComputedStyle(textEditor);
+    var key = [cs.fontFamily, cs.fontSize, cs.fontWeight, cs.fontStyle, cs.letterSpacing].join('|');
+    if (charWidthCache.key === key) return charWidthCache;
+    var cv = editorCharWidths._c || (editorCharWidths._c = document.createElement('canvas'));
+    var ctx = cv.getContext('2d');
+    ctx.font = cs.fontStyle + ' ' + cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
+    var sample = 'WM@#%&08mgiw', ascii = 0;
+    for (var i = 0; i < sample.length; i++) ascii = Math.max(ascii, ctx.measureText(sample.charAt(i)).width);
+    var ls = (cs.letterSpacing && cs.letterSpacing !== 'normal') ? (parseFloat(cs.letterSpacing) || 0) : 0;
+    var fs = parseFloat(cs.fontSize) || 14;
+    charWidthCache = { key: key, ascii: Math.max(1, ascii + ls), wide: Math.max(ascii + ls, fs * 1.5 + ls) };
+    return charWidthCache;
+  }
+
+  // Wrapped heights (px) for every line in `lines`. Lines whose upper-bound width fits the
+  // editor stay at one line height; only candidate lines are laid out in the hidden mirror,
+  // so huge files with short lines cost almost nothing.
+  function measureLineHeights(lines) {
+    var n = lines.length, lh = editorMetrics.lineHeight, out = new Array(n), i;
     var width = editorContentWidth();
-    if (width <= 0) return null;
-    measureMirror.style.width = width + 'px';
-    var html = '';
-    for (var i = 0; i < lines.length; i++) html += '<div>' + (escapeHtml(lines[i]) || '&nbsp;') + '</div>';
-    measureMirror.innerHTML = html;
-    var children = measureMirror.children;
-    var heights = new Array(children.length);
-    for (var j = 0; j < children.length; j++) heights[j] = Math.max(editorMetrics.lineHeight, children[j].offsetHeight);
-    measureMirror.innerHTML = '';
-    return heights;
+    if (width <= 0) { for (i = 0; i < n; i++) out[i] = lh; return out; }
+    var cw = editorCharWidths();
+    var limit = width - 2;
+    var idx = [];
+    for (i = 0; i < n; i++) {
+      var line = lines[i];
+      out[i] = lh;
+      if (!line) continue;
+      if (line.length * cw.ascii < limit) {
+        if (!/[^\t\x20-\x7e]/.test(line)) continue; // narrow ASCII only: cannot wrap
+        var est = 0;
+        for (var k = 0; k < line.length && est < limit; k++) {
+          var c = line.charCodeAt(k);
+          est += c === 9 ? cw.ascii * 4 : (c >= 0x20 && c < 0x7f ? cw.ascii : cw.wide);
+        }
+        if (est < limit) continue;
+      }
+      idx.push(i);
+    }
+    if (idx.length) {
+      measureMirror.style.width = width + 'px';
+      var html = '';
+      for (i = 0; i < idx.length; i++) html += '<div>' + escapeHtml(lines[idx[i]]) + '</div>';
+      measureMirror.innerHTML = html;
+      var children = measureMirror.children;
+      for (i = 0; i < idx.length; i++) out[idx[i]] = Math.max(lh, children[i].offsetHeight);
+      measureMirror.innerHTML = '';
+    }
+    return out;
+  }
+
+  function gutterMetricsKey(tab, wrap, width) {
+    var s = state.settings;
+    return [wrap ? 1 : 0, width, editorMetrics.lineHeight, s.fontSize, tab.zoom || 1,
+            s.fontFamily || '', s.fontWeight || '', s.fontStyle || ''].join('|');
   }
 
   var gutterVirtual = false;
@@ -502,13 +549,10 @@
     var tab = activeTab();
     if (!tab || !isTextLike(tab.kind)) return;
     var s = state.settings;
-    if (!s.lineNumbers) return;
-    var text = tab.text;
     var n = gutterLineCount(tab);
     var lh = editorMetrics.lineHeight;
-    if (n > 3000) {
-      // Large file: only a window of line numbers is rendered around the viewport (keeps
-      // typing and scrolling fast even for 100k+ line files).
+    if (tab.bigText || tab.big) {
+      // Paged views have fixed-height rows of their own; no wrapped-line metrics needed.
       editorMetrics.heights = null;
       editorMetrics.prefix = null;
       gutterVirtual = true;
@@ -517,29 +561,37 @@
       gutterDomTabId = null;
       gutterDomKey = '';
       applyGutterWidth(n, tab);
-      renderGutterWindow(true);
-      syncGutterScroll();
+      if (s.lineNumbers) {
+        renderGutterWindow(true);
+        syncGutterScroll();
+      }
       updateCurrentLine();
       return;
     }
-    gutterVirtual = false;
-    gutterWinFirst = -1; gutterWinLast = -1;
-    applyGutterWidth(n, tab);
-    var lines = text.split('\n');
-    var wrap = !!(s.wordWrap && tab.kind !== 'binary' && lines.length <= 3000);
+    var lines = tab.text.split('\n');
+    var wrap = !!(s.wordWrap && tab.kind !== 'binary');
     var width = wrap ? editorContentWidth() : 0;
-    var key = [wrap ? 1 : 0, width, lh, s.fontSize, tab.zoom || 1, s.fontFamily || ''].join('|');
+    var key = gutterMetricsKey(tab, wrap, width);
+    // Large files keep a windowed gutter DOM, but wrapped-line metrics are tracked for
+    // every size so highlighting, the current-line bar and scroll-to-line stay aligned
+    // when long lines wrap.
+    gutterVirtual = n > 3000;
+    applyGutterWidth(n, tab);
     var cache = tab._gutter;
-    if (cache && gutterDomTabId === tab.id && gutterDomKey === key
-        && cache.key === key && cache.lines.length === lines.length
-        && lineGutterInner.children.length === lines.length
-        && (!wrap || (cache.heights && cache.prefix))) {
+    var domOk = !!(cache && cache.key === key && cache.lines.length === lines.length
+      && gutterDomTabId === tab.id && gutterDomKey === key
+      && (gutterVirtual ? lineGutterInner.children.length > 0 : lineGutterInner.children.length === lines.length)
+      && (!wrap || (cache.heights && cache.prefix)));
+    if (domOk) {
       if (!wrap) {
         // Gutter rows have fixed height, so content edits that keep the line count do
         // not require rebuilding or re-measuring anything.
         cache.lines = lines;
         editorMetrics.heights = null;
         editorMetrics.prefix = null;
+        scheduleTextHl();
+        if (!s.lineNumbers) { gutterDomTabId = null; gutterDomKey = ''; gutterWinFirst = -1; gutterWinLast = -1; updateCurrentLine(); return; }
+        if (gutterVirtual) renderGutterWindow(false);
         syncGutterScroll();
         updateCurrentLine();
         return;
@@ -549,6 +601,9 @@
       if (first === lines.length) {
         editorMetrics.heights = cache.heights;
         editorMetrics.prefix = cache.prefix;
+        scheduleTextHl();
+        if (!s.lineNumbers) { gutterDomTabId = null; gutterDomKey = ''; gutterWinFirst = -1; gutterWinLast = -1; updateCurrentLine(); return; }
+        if (gutterVirtual) renderGutterWindow(false);
         syncGutterScroll();
         updateCurrentLine();
         return;
@@ -557,48 +612,60 @@
       while (last > first && cache.lines[last] === lines[last]) last--;
       // Only the edited lines can change wrapped height; re-measure that slice and patch
       // their gutter rows instead of rebuilding thousands of DOM nodes on every keystroke.
-      var changedHeights = measureWrappedLines(lines.slice(first, last + 1));
-      if (changedHeights) {
-        var heights = cache.heights;
-        var prefix = cache.prefix;
-        var children = lineGutterInner.children;
-        for (var c = 0; c < changedHeights.length; c++) {
-          var hi = first + c;
-          heights[hi] = changedHeights[c];
-          var child = children[hi];
-          if (child) {
-            child.style.height = heights[hi] + 'px';
-            child.style.lineHeight = lh + 'px';
-          }
+      var changedHeights = measureLineHeights(lines.slice(first, last + 1));
+      var heights = cache.heights;
+      var prefix = cache.prefix;
+      var children = lineGutterInner.children;
+      for (var c = 0; c < changedHeights.length; c++) {
+        var hi = first + c;
+        heights[hi] = changedHeights[c];
+        if (!gutterVirtual && children[hi]) {
+          children[hi].style.height = heights[hi] + 'px';
+          children[hi].style.lineHeight = lh + 'px';
         }
-        for (var p = first; p < lines.length; p++) prefix[p + 1] = prefix[p] + heights[p];
-        cache.lines = lines;
-        editorMetrics.heights = heights;
-        editorMetrics.prefix = prefix;
-        syncGutterScroll();
-        updateCurrentLine();
-        return;
       }
-    }
-    var heights = wrap ? measureWrappedLines(lines) : null;
-    editorMetrics.heights = heights;
-    var prefix = null;
-    if (heights) {
-      prefix = new Array(lines.length + 1);
-      prefix[0] = 0;
-      for (var i = 0; i < heights.length; i++) prefix[i + 1] = prefix[i] + heights[i];
+      for (var p = first; p < lines.length; p++) prefix[p + 1] = prefix[p] + heights[p];
+      cache.lines = lines;
+      editorMetrics.heights = heights;
       editorMetrics.prefix = prefix;
-    } else editorMetrics.prefix = null;
-    var parts = [];
-    if (heights) {
-      for (var a = 0; a < lines.length; a++) parts.push('<div class="ln" data-line="' + a + '" style="height:' + heights[a] + 'px;line-height:' + lh + 'px">' + (a + 1) + '</div>');
-    } else {
-      for (var b = 0; b < lines.length; b++) parts.push('<div class="ln" data-line="' + b + '" style="height:' + lh + 'px;line-height:' + lh + 'px">' + (b + 1) + '</div>');
+      scheduleTextHl();
+      if (!s.lineNumbers) { gutterDomTabId = null; gutterDomKey = ''; gutterWinFirst = -1; gutterWinLast = -1; updateCurrentLine(); return; }
+      if (gutterVirtual) renderGutterWindow(true);
+      syncGutterScroll();
+      updateCurrentLine();
+      return;
     }
-    lineGutterInner.innerHTML = parts.join('');
-    tab._gutter = { key: key, lines: lines, heights: heights, prefix: prefix };
+    var heights2 = wrap ? measureLineHeights(lines) : null;
+    editorMetrics.heights = heights2;
+    var prefix2 = null;
+    if (heights2) {
+      prefix2 = new Array(lines.length + 1);
+      prefix2[0] = 0;
+      for (var i = 0; i < heights2.length; i++) prefix2[i + 1] = prefix2[i] + heights2[i];
+    }
+    editorMetrics.prefix = prefix2;
+    tab._gutter = { key: key, lines: lines, heights: heights2, prefix: prefix2 };
+    scheduleTextHl();
+    if (!s.lineNumbers) {
+      gutterDomTabId = null; gutterDomKey = ''; gutterWinFirst = -1; gutterWinLast = -1;
+      updateCurrentLine();
+      return;
+    }
     gutterDomTabId = tab.id;
     gutterDomKey = key;
+    if (gutterVirtual) {
+      gutterWinFirst = -1; gutterWinLast = -1;
+      renderGutterWindow(true);
+    } else {
+      var parts = [];
+      if (heights2) {
+        for (var a = 0; a < lines.length; a++) parts.push('<div class="ln" data-line="' + a + '" style="height:' + heights2[a] + 'px;line-height:' + lh + 'px">' + (a + 1) + '</div>');
+      } else {
+        for (var b = 0; b < lines.length; b++) parts.push('<div class="ln" data-line="' + b + '" style="height:' + lh + 'px;line-height:' + lh + 'px">' + (b + 1) + '</div>');
+      }
+      lineGutterInner.innerHTML = parts.join('');
+      gutterWinFirst = -1; gutterWinLast = -1;
+    }
     syncGutterScroll();
     updateCurrentLine();
   }
@@ -606,22 +673,39 @@
   // Windowed gutter for large files: renders a window of line numbers around the
   // viewport and keeps it until scrolling leaves that window (hysteresis). Rows are
   // positioned purely through the #lineGutterInner transform — no spacer elements, which
-  // would hit Blink's maximum element height on huge files.
+  // would hit Blink's maximum element height on huge files. With word wrap on, rows carry
+  // their wrapped height and the window is located through the prefix-sum table.
   function renderGutterWindow(force) {
     var tab = activeTab();
     if (!tab || !isTextLike(tab.kind) || !gutterVirtual) return;
     var sc = gutterScroller();
     var n = gutterLineCount(tab);
     var lh = editorMetrics.lineHeight;
-    var topLine = Math.max(0, Math.floor((gutterVirtualTop() - editorMetrics.padTop) / lh));
-    var visLines = Math.ceil(sc.clientHeight / lh) + 2;
-    var needFirst = Math.max(0, topLine - 2);
-    var needLast = Math.min(n - 1, topLine + visLines + 2);
+    var heights = editorMetrics.heights, prefix = editorMetrics.prefix;
+    var usePrefix = !!(heights && prefix && prefix.length > n);
+    var vTop = gutterVirtualTop() - editorMetrics.padTop;
+    var needFirst, needLast;
+    if (usePrefix) {
+      var lo = 0, hi = n - 1;
+      while (lo < hi) { var mid = (lo + hi) >> 1; if (prefix[mid + 1] > vTop) hi = mid; else lo = mid + 1; }
+      var lo2 = 0, hi2 = n - 1, vBot = vTop + sc.clientHeight;
+      while (lo2 < hi2) { var mid2 = (lo2 + hi2 + 1) >> 1; if (prefix[mid2] < vBot) lo2 = mid2; else hi2 = mid2 - 1; }
+      needFirst = Math.max(0, lo - 2);
+      needLast = Math.min(n - 1, lo2 + 2);
+    } else {
+      var topLine = Math.max(0, Math.floor(vTop / lh));
+      var visLines = Math.ceil(sc.clientHeight / lh) + 2;
+      needFirst = Math.max(0, topLine - 2);
+      needLast = Math.min(n - 1, topLine + visLines + 2);
+    }
     if (!force && gutterWinFirst >= 0 && lineGutterInner.children.length && needFirst >= gutterWinFirst && needLast <= gutterWinLast) return;
     var first = Math.max(0, needFirst - GUTTER_OVERSCAN);
     var last = Math.min(n - 1, needLast + GUTTER_OVERSCAN);
     var parts = [];
-    for (var a = first; a <= last; a++) parts.push('<div class="ln" data-line="' + a + '" style="height:' + lh + 'px;line-height:' + lh + 'px">' + (a + 1) + '</div>');
+    for (var a = first; a <= last; a++) {
+      var h = usePrefix ? heights[a] : lh;
+      parts.push('<div class="ln" data-line="' + a + '" style="height:' + h + 'px;line-height:' + lh + 'px">' + (a + 1) + '</div>');
+    }
     lineGutterInner.innerHTML = parts.join('');
     gutterWinFirst = first; gutterWinLast = last;
     syncGutterScroll();
@@ -629,6 +713,11 @@
   }
 
   function syncGutterScroll() {
-    var off = gutterVirtual && gutterWinFirst >= 0 ? gutterWinFirst * editorMetrics.lineHeight : 0;
+    var off = 0;
+    if (gutterVirtual && gutterWinFirst >= 0) {
+      var pre = editorMetrics.prefix;
+      off = (pre && editorMetrics.heights && pre.length > gutterWinFirst)
+        ? pre[gutterWinFirst] : gutterWinFirst * editorMetrics.lineHeight;
+    }
     lineGutterInner.style.transform = 'translateY(' + (editorMetrics.padTop - gutterVirtualTop() + off) + 'px)';
   }

@@ -389,7 +389,13 @@
         if (src.charAt(t) === ':') emit(out, 'p', src.slice(i, j)); else emit(out, 's', src.slice(i, j));
         i = j; continue;
       }
-      if (/[0-9-]/.test(ch)) {
+      if (ch === '-' && src.charCodeAt(i + 1) >= 48 && src.charCodeAt(i + 1) <= 57) {
+        // JSON numbers are unsigned tokens; a leading minus is part of the number.
+        RE_NUM.lastIndex = i + 1;
+        var nn = RE_NUM.exec(src);
+        if (nn) { emit(out, 'n', '-' + nn[0]); i += 1 + nn[0].length; continue; }
+      }
+      if (/[0-9]/.test(ch)) {
         RE_NUM.lastIndex = i;
         var nm = RE_NUM.exec(src);
         if (nm) { emit(out, 'n', nm[0]); i += nm[0].length; continue; }
